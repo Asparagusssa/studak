@@ -5,33 +5,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"studak/internal/crud"
 	"studak/internal/models"
 )
 
 func configuredAdmin(channel string, id int64) bool {
-	if id <= 0 {
-		return false
-	}
-	key := "ADMIN_MAX_IDS"
-	if channel == "telegram" {
-		key = "ADMIN_TELEGRAM_IDS"
-	}
-	for _, part := range strings.Split(os.Getenv(key), ",") {
-		parsed, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
-		if err == nil && parsed > 0 && parsed == id {
-			return true
-		}
-	}
-	return false
+	return crud.ConfiguredOwner(channel, id)
 }
-func (b *Bot) isAdmin(id int64) bool { return configuredAdmin(b.channel(), id) }
+func (b *Bot) isAdmin(id int64) bool { return b.hasStaffAccess(id) }
 func protectedAdmin(u *models.User) bool {
 	return (u.TelegramID != nil && configuredAdmin("telegram", *u.TelegramID)) || (u.MaxID != nil && configuredAdmin("max", *u.MaxID))
 }
@@ -64,6 +49,17 @@ func (b *Bot) adminHome(id int64, intro string) error {
 	if !b.isAdmin(id) {
 		return b.send(id, "Нет доступа к админке. Твой ID можно узнать командой /id.", nil)
 	}
+	role, err := crud.StaffRole(b.DB, b.channel(), id)
+	if err != nil {
+		return err
+	}
+	pending, err := crud.CountPendingStudentVerifications(b.DB, b.channel())
+	if err != nil {
+		return err
+	}
+	if !crud.StaffCan(role, crud.StaffAdmin) {
+		return b.send(id, withIntro(intro, "Админка\nРоль: модератор\nПроверка заявок доступна только в текущем мессенджере."), [][]Button{{CallbackButton(fmt.Sprintf("Проверка учёбы · %d", pending), "admin:vhome")}, {CallbackButton("В меню", "menu:home")}})
+	}
 	stats, err := crud.RegisteredUsers(b.DB)
 	if err != nil {
 		return err
@@ -78,6 +74,10 @@ func (b *Bot) adminHome(id int64, intro string) error {
 	}
 	text := fmt.Sprintf("Админка\n%s\n\nВсего зарегистрировано: %d\nTelegram: %d\nMAX: %d\nДругие: %d\nЗаблокировано: %d", status, stats.Total, stats.Telegram, stats.Max, stats.Web, stats.Banned)
 	rows := [][]Button{{CallbackButton("Все пользователи", "admin:users:0")}, {CallbackButton("Сбросить пропуски у всех", "admin:reset:0")}}
+	rows = append(rows, []Button{CallbackButton(fmt.Sprintf("Проверка учёбы · %d", pending), "admin:vhome")})
+	if role == crud.StaffOwner {
+		rows = append(rows, []Button{CallbackButton("Команда", "admin:staff"), CallbackButton("Журнал ролей", "admin:stafflog:0")})
+	}
 	if !started {
 		rows = append(rows, []Button{CallbackButton("Запустить знакомства", "admin:launch:0")})
 	}
@@ -150,16 +150,41 @@ func (b *Bot) onAdmin(s *models.BotSession, raw string) error {
 		return b.send(s.ExternalID, "Нет доступа к админке.", nil)
 	}
 	action, arg, _ := strings.Cut(raw, ":")
+	role, err := crud.StaffRole(b.DB, b.channel(), s.ExternalID)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(action, "v") {
+		return b.onVerificationAdmin(s, action, arg)
+	}
+	if strings.HasPrefix(action, "staff") {
+		if !crud.StaffCan(role, crud.StaffManage) {
+			return b.send(s.ExternalID, "Менять роли и просматривать журнал может только владелец.", nil)
+		}
+		return b.onStaffAdmin(s, action, arg)
+	}
+	if action != "home" && action != "confirm" && action != "cancel" && !crud.StaffCan(role, crud.StaffAdmin) {
+		return b.send(s.ExternalID, "Это действие доступно администратору или владельцу.", nil)
+	}
 	switch action {
 	case "home":
+		if err := b.clearAdminPending(s); err != nil {
+			return err
+		}
 		return b.adminHome(s.ExternalID, "")
 	case "users":
+		if err := b.clearAdminPending(s); err != nil {
+			return err
+		}
 		offset, err := strconv.Atoi(arg)
 		if err != nil || offset < 0 || offset > 1000000 {
 			offset = 0
 		}
 		return b.adminUsers(s.ExternalID, offset)
 	case "user":
+		if err := b.clearAdminPending(s); err != nil {
+			return err
+		}
 		target, ok := userIDArg(arg)
 		if !ok {
 			return b.adminHome(s.ExternalID, "")
@@ -226,46 +251,100 @@ func (b *Bot) confirmAdmin(s *models.BotSession, token string) error {
 	}
 	var changed int64
 	var action string
+	var reviewed *models.StudentVerificationRequest
+	var roleAudit *models.StaffAudit
 	err := b.DB.Transaction(func(tx *gorm.DB) error {
+		// Serialize staff decisions before touching user or session rows.
+		if err := crud.RequireStaffCapability(tx, b.channel(), s.ExternalID, crud.StaffModerate); err != nil {
+			return err
+		}
 		var pending models.BotSession
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND admin_token = ?", s.ID, token).First(&pending).Error; err != nil {
-			return crud.ErrNotFound
+		if err := tx.Where("id = ? AND channel = ? AND external_id = ? AND admin_token = ?", s.ID, b.channel(), s.ExternalID, token).First(&pending).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return crud.ErrNotFound
+			}
+			return err
 		}
 		action = pending.AdminAction
-		if action == "ban" {
-			user, err := crud.GetUser(tx, pending.AdminTarget)
+		if strings.HasPrefix(action, "role_") {
+			var err error
+			roleAudit, err = b.applyStaffRole(tx, s.ExternalID, action, pending.AdminTarget)
 			if err != nil {
 				return err
 			}
-			if protectedAdmin(user) {
-				return crud.ErrInvalidInput
+		} else if action == "vapprove" || strings.HasPrefix(action, "vrej_") {
+			var err error
+			reviewed, err = b.applyVerificationReview(tx, s.ExternalID, action, pending.AdminTarget)
+			if err != nil {
+				return err
+			}
+		} else if action == "vnotify" {
+			var err error
+			reviewed, err = crud.GetStudentVerificationRequest(tx, pending.AdminTarget)
+			if err != nil {
+				return err
+			}
+			if reviewed.Channel != b.channel() || reviewed.ReviewerChannel != b.channel() || reviewed.ReviewerExternalID != s.ExternalID || (reviewed.Status != models.VerificationApproved && reviewed.Status != models.VerificationRejected) {
+				return crud.ErrNotFound
+			}
+		} else {
+			if err := crud.RequireStaffCapability(tx, b.channel(), s.ExternalID, crud.StaffAdmin); err != nil {
+				return err
+			}
+			if action == "ban" {
+				user, err := crud.GetUser(tx, pending.AdminTarget)
+				if err != nil {
+					return err
+				}
+				if protectedAdmin(user) {
+					return crud.ErrInvalidInput
+				}
+			}
+			switch action {
+			case "ban", "unban":
+				if err := crud.SetUserBanned(tx, pending.AdminTarget, action == "ban"); err != nil {
+					return err
+				}
+			case "reset":
+				var err error
+				changed, err = crud.ResetSkips(tx, pending.AdminTarget)
+				if err != nil {
+					return err
+				}
+			case "launch":
+				if err := crud.StartDating(tx); err != nil {
+					return err
+				}
+			default:
+				return crud.ErrNotFound
 			}
 		}
-		switch action {
-		case "ban", "unban":
-			if err := crud.SetUserBanned(tx, pending.AdminTarget, action == "ban"); err != nil {
-				return err
-			}
-		case "reset":
-			var err error
-			changed, err = crud.ResetSkips(tx, pending.AdminTarget)
-			if err != nil {
-				return err
-			}
-		case "launch":
-			if err := crud.StartDating(tx); err != nil {
-				return err
-			}
-		default:
+		// Verification can lock a user and then that user's session. Consume the
+		// confirmation after the action to keep the same lock order. If another
+		// request replaced the token in the meantime, roll back the action.
+		result := tx.Model(&pending).Where("admin_token = ?", token).Updates(map[string]any{"admin_token": "", "admin_action": "", "admin_target": 0})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
 			return crud.ErrNotFound
 		}
-		return tx.Model(&pending).Updates(map[string]any{"admin_token": "", "admin_action": "", "admin_target": 0}).Error
+		return nil
 	})
-	if errors.Is(err, crud.ErrNotFound) || errors.Is(err, crud.ErrInvalidInput) {
+	if errors.Is(err, crud.ErrStaffForbidden) {
+		return b.send(s.ExternalID, "Недостаточно прав. Действие не выполнено.", nil)
+	}
+	if errors.Is(err, crud.ErrNotFound) || errors.Is(err, crud.ErrInvalidInput) || errors.Is(err, crud.ErrAlreadyExists) || errors.Is(err, crud.ErrBanned) {
 		return b.adminHome(s.ExternalID, "Подтверждение устарело или действие недоступно.")
 	}
 	if err != nil {
 		return err
+	}
+	if reviewed != nil {
+		return b.afterVerificationReview(s.ExternalID, reviewed)
+	}
+	if roleAudit != nil {
+		return b.send(s.ExternalID, fmt.Sprintf("Права изменены: %s · %d → %s.\nИзменение записано в журнал.", roleAudit.TargetChannel, roleAudit.TargetExternalID, staffRoleLabel(roleAudit.NewRole)), [][]Button{{CallbackButton("В админку", "admin:home")}})
 	}
 	text := "Готово."
 	if action == "reset" {

@@ -69,7 +69,7 @@ func (b *Bot) sendOwn(s *models.BotSession, user *models.User, intro string) err
 	} else {
 		intro += "\nUsername Telegram не указан: после мэтча будет доступна ссылка на профиль."
 	}
-	rows = append(rows, []Button{CallbackButton("В меню", "menu:home")})
+	rows = append(rows, []Button{verificationEntry(user)}, []Button{CallbackButton("В меню", "menu:home")})
 	return b.sendProfile(s.ExternalID, user, intro, rows)
 }
 

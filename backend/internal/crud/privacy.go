@@ -116,6 +116,9 @@ func DeleteMessengerProfile(db *gorm.DB, userID uint, externalID int64, channel,
 			return err
 		}
 		// PostgreSQL cascades matching, block and university links.
+		if err := tx.Where("user_id = ?", userID).Delete(&models.StudentVerificationRequest{}).Error; err != nil {
+			return err
+		}
 		return tx.Delete(&user).Error
 	})
 }

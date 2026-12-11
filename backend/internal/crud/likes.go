@@ -68,6 +68,12 @@ func setLike(db *gorm.DB, fromUserID, toUserID uint, isLike, once, inbox bool) (
 		if from.Platform() == "" || from.Platform() != to.Platform() {
 			return ErrNotFound
 		}
+		if !studentPoolPairAllowed(from, to) {
+			if from.SearchPool == models.SearchPoolVerified && !from.IsStudentVerified() {
+				return ErrVerificationRequired
+			}
+			return ErrNotFound
+		}
 		if from.Platform() == "max" {
 			if _, valid := models.NormalizeMaxContact(from.MaxContact); !valid {
 				return ErrContactRequired

@@ -24,6 +24,10 @@ func DeliverPendingMatch(db *gorm.DB, a, b uint, send func(*models.User, *models
 			if users[0].Platform() == "" || users[0].Platform() != users[1].Platform() {
 				return ErrNotFound
 			}
+			if !studentPoolPairAllowed(&users[0], &users[1]) {
+				// A queued contact must not outlive a change of pool/approval.
+				return tx.Where("is_mutual = ? AND ((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?))", true, a, b, b, a).Delete(&models.Like{}).Error
+			}
 			var pair []models.Like
 			if err := tx.Where("((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)) AND is_like = ? AND is_mutual = ?", a, b, b, a, true, true).Find(&pair).Error; err != nil {
 				return err

@@ -33,6 +33,7 @@ type CreateUserInput struct {
 	MaxContact             string `json:"-"`
 	MyUniversityID         *uint  `json:"my_university_id"`
 	SearchMode             string `json:"search_mode"`
+	SearchPool             string `json:"search_pool"`
 	SearchGender           string `json:"-"`
 	PreferredUniversityIDs []uint `json:"preferred_university_ids"`
 }
@@ -51,6 +52,7 @@ type UpdateUserInput struct {
 	MaxContact             *string `json:"-"`
 	MyUniversityID         *uint   `json:"my_university_id"`
 	SearchMode             *string `json:"search_mode"`
+	SearchPool             *string `json:"search_pool"`
 	SearchGender           *string `json:"-"`
 	PreferredUniversityIDs *[]uint `json:"preferred_university_ids"`
 }
@@ -71,6 +73,7 @@ func CreateUser(db *gorm.DB, in CreateUserInput) (*models.User, error) {
 		MaxContact:       strings.TrimSpace(in.MaxContact),
 		MyUniversityID:   in.MyUniversityID,
 		SearchMode:       strings.TrimSpace(in.SearchMode),
+		SearchPool:       strings.TrimSpace(in.SearchPool),
 		SearchGender:     strings.TrimSpace(in.SearchGender),
 	}
 	if user.MaxPhotoToken != "" || user.TelegramPhotoID != "" {
@@ -87,6 +90,9 @@ func CreateUser(db *gorm.DB, in CreateUserInput) (*models.User, error) {
 	}
 	if user.SearchMode == "" {
 		user.SearchMode = models.SearchModeAll
+	}
+	if user.SearchPool == "" {
+		user.SearchPool = models.SearchPoolAll
 	}
 	if user.SearchGender == "" {
 		user.SearchGender = models.SearchGenderAll
@@ -132,6 +138,7 @@ func UpdateUser(db *gorm.DB, id uint, in UpdateUserInput) (*models.User, error) 
 		if user.Banned {
 			return ErrBanned
 		}
+		universityChanged := in.MyUniversityID != nil && (user.MyUniversityID == nil || *in.MyUniversityID != *user.MyUniversityID)
 		if in.Name != nil {
 			user.Name = strings.TrimSpace(*in.Name)
 		}
@@ -177,12 +184,23 @@ func UpdateUser(db *gorm.DB, id uint, in UpdateUserInput) (*models.User, error) 
 		if in.SearchGender != nil {
 			user.SearchGender = strings.TrimSpace(*in.SearchGender)
 		}
+		if universityChanged {
+			user.VerifiedAt, user.VerifiedUniversityID, user.SearchPool = nil, nil, models.SearchPoolAll
+		}
+		if in.SearchPool != nil {
+			user.SearchPool = strings.TrimSpace(*in.SearchPool)
+		}
 		if err := validateUser(&user); err != nil {
 			return err
 		}
 
 		if err := tx.Omit("MyUniversity", "PreferredUniversities").Save(&user).Error; err != nil {
 			return err
+		}
+		if universityChanged {
+			if err := invalidateStudentVerification(tx, user.ID); err != nil {
+				return err
+			}
 		}
 
 		if in.PreferredUniversityIDs != nil {
@@ -237,6 +255,12 @@ func GetUserByMaxID(db *gorm.DB, maxID int64) (*models.User, error) {
 }
 
 func validateUser(u *models.User) error {
+	if !models.IsValidSearchPool(u.SearchPool) {
+		return invalid("search_pool must be all or verified")
+	}
+	if u.SearchPool == models.SearchPoolVerified && (!u.IsStudentVerified() || (u.Platform() != "max" && u.Platform() != "telegram")) {
+		return ErrVerificationRequired
+	}
 	if !models.IsValidTelegramUsername(u.TelegramUsername) {
 		return invalid("invalid Telegram username")
 	}

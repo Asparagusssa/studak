@@ -41,6 +41,8 @@ const (
 	stepRegistrationContact = "registration_contact"
 	stepMenu                = "menu"
 	stepWrite               = "write"
+	stepVerificationPhoto   = "verification_photo"
+	stepVerificationPreview = "verification_preview"
 )
 
 var errInvalidUpdate = errors.New("invalid MAX update")
@@ -178,6 +180,7 @@ func (b *Bot) onStart(maxID int64, displayName string) error {
 		return err
 	}
 	if user, err := b.lookupUser(maxID); err == nil {
+		clearVerificationDraft(s)
 		id := user.ID
 		s.UserID = &id
 		s.Step = stepMenu
@@ -227,15 +230,27 @@ func (b *Bot) onMessage(maxID int64, body Body) error {
 	if lower == "/admin" {
 		return b.adminHome(maxID, "")
 	}
+	if strings.HasPrefix(lower, "/staff ") {
+		return b.staffCommand(s, text)
+	}
+	if lower == "/cancel" && isVerificationStep(s.Step) {
+		return b.verificationHome(s, "Отправку подтверждения отменили.")
+	}
 	if lower == "/cancel" && s.Step == stepWrite {
 		return b.cancelWrite(s)
 	}
 	if lower == "/start" || lower == "/menu" || lower == "меню" || lower == "☰ меню" || lower == "старт" || lower == "начать" {
+		if err := b.clearAdminPending(s); err != nil {
+			return err
+		}
 		name := ""
 		if user, err := b.lookupUser(maxID); err == nil {
 			name = user.Name
 		}
 		return b.onStart(maxID, name)
+	}
+	if handled, err := b.staffInput(s, text); handled || err != nil {
+		return err
 	}
 	if s.Step == stepWrite {
 		if s.PeerUserID != nil {
@@ -251,6 +266,9 @@ func (b *Bot) onMessage(maxID int64, body Body) error {
 	}
 	if s.Step == stepBlock {
 		return b.resume(s, "")
+	}
+	if isVerificationStep(s.Step) {
+		return b.receiveVerificationPhoto(s, body)
 	}
 	token, images := body.imageToken()
 	if s.Step == stepPhoto || s.Step == stepEditPhoto {
@@ -351,6 +369,14 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 	kind, arg, _ := strings.Cut(payload, ":")
 	if kind == "admin" {
 		return b.onAdmin(s, arg)
+	}
+	if s.AdminAction != "" {
+		if err := b.clearAdminPending(s); err != nil {
+			return err
+		}
+	}
+	if kind == "verify" {
+		return b.handleVerification(s, arg)
 	}
 	switch kind {
 	case "gender":
@@ -627,6 +653,10 @@ func (b *Bot) resume(s *models.BotSession, intro string) error {
 		return b.cancelWrite(s)
 	case stepContact, stepRegistrationContact:
 		return b.askMaxContact(s, intro)
+	case stepVerificationPhoto:
+		return b.askVerificationPhoto(s, intro)
+	case stepVerificationPreview:
+		return b.previewVerification(s, intro)
 	case stepMenu:
 		return b.send(id, menuText, menuKeyboard())
 	default:
@@ -937,10 +967,18 @@ func (b *Bot) session(maxID int64) (*models.BotSession, error) {
 // A stale webhook can update a session, but it must not recreate a session
 // that was removed when its owner deleted the profile.
 func (b *Bot) saveSession(s *models.BotSession) error {
+	if !isVerificationStep(s.Step) {
+		clearVerificationDraft(s)
+	}
 	return b.DB.Model(s).Select("*").Omit("id", "created_at").Updates(s).Error
 }
 
 func (b *Bot) send(userID int64, text string, keyboard [][]Button) error {
+	var err error
+	keyboard, err = b.personalizeVerificationMenu(userID, keyboard)
+	if err != nil {
+		return err
+	}
 	mainMenu := false
 	for _, row := range keyboard {
 		for _, button := range row {
@@ -970,7 +1008,7 @@ func (b *Bot) send(userID int64, text string, keyboard [][]Button) error {
 		if !started && !strings.Contains(text, "готовится к запуску") {
 			text += "\nСейчас собираем анкеты. Знакомства откроются после запуска."
 		}
-		if b.isAdmin(userID) {
+		if b.hasStaffAccess(userID) {
 			keyboard = append(keyboard, []Button{CallbackButton("Админка", "admin:home")})
 		}
 	}
@@ -991,8 +1029,8 @@ func (b *Bot) context() context.Context {
 func menuKeyboard() [][]Button {
 	return [][]Button{
 		{CallbackButton("✨ Смотреть анкеты", "menu:feed")},
-		{CallbackButton("💌 Входящие лайки", "menu:incoming")},
-		{CallbackButton("Моя анкета", "menu:profile")},
+		{CallbackButton("💌 Лайки", "menu:incoming"), CallbackButton("Моя анкета", "menu:profile")},
+		{CallbackButton(verificationButtonLabel, "verify:home")},
 		{CallbackButton("Где искать", "menu:filter"), CallbackButton("Кого искать", "menu:who")},
 		{CallbackButton("⚙️ Настройки", "privacy:home")},
 	}
@@ -1022,6 +1060,9 @@ func formatProfile(u *models.User) string {
 		fmt.Fprintf(&b, " · %s", gender)
 	}
 	fmt.Fprintf(&b, "\n🎓 %s", uni)
+	if u.IsStudentVerified() {
+		b.WriteString("\n✅ Учёба подтверждена")
+	}
 	if strings.TrimSpace(u.Bio) != "" {
 		fmt.Fprintf(&b, "\n\n%s", u.Bio)
 	}

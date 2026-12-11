@@ -44,6 +44,12 @@ func SetUserBanned(db *gorm.DB, id uint, banned bool) error {
 			return err
 		}
 		if banned {
+			if err := tx.Model(&models.StudentVerificationRequest{}).Where("user_id = ? AND status = ?", id, models.VerificationPending).Updates(map[string]any{"status": models.VerificationCancelled, "proof_token": "", "reviewed_at": tx.NowFunc()}).Error; err != nil {
+				return err
+			}
+			if err := clearVerificationPreview(tx, id); err != nil {
+				return err
+			}
 			// Undelivered mutuality notifications must not disclose banned profiles.
 			return tx.Where("is_mutual = ? AND (from_user_id = ? OR to_user_id = ?)", true, id, id).Delete(&models.Like{}).Error
 		}

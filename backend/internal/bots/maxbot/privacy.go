@@ -116,7 +116,7 @@ func (b *Bot) handlePrivacy(s *models.BotSession, payload string) error {
 func (b *Bot) sendPrivacy(s *models.BotSession, user *models.User, intro string) error {
 	action := "Поставить на паузу"
 	target := "privacy:pause"
-	status := "Анкета видна в поиске. На паузе новые знакомства остановятся, а существующие мэтчи и контакты останутся доступны."
+	status := "Анкета видна в поиске. На паузе новые знакомства остановятся, а полученные контакты останутся в переписке."
 	if user.Paused {
 		action, target = "Вернуть в поиск", "privacy:resume"
 		status = "Анкета скрыта из поиска. Полученные контакты остались в переписке."

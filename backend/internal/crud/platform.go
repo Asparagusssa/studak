@@ -14,6 +14,9 @@ func profileViewer(db *gorm.DB, userID uint) (*models.User, error) {
 	if viewer.Banned {
 		return nil, ErrBanned
 	}
+	if viewer.SearchPool == models.SearchPoolVerified && !viewer.IsStudentVerified() {
+		return nil, ErrVerificationRequired
+	}
 	if viewer.Platform() == "max" {
 		if _, valid := models.NormalizeMaxContact(viewer.MaxContact); !valid {
 			return nil, ErrContactRequired
@@ -38,8 +41,37 @@ func samePlatformProfiles(db *gorm.DB, viewer *models.User) *gorm.DB {
 
 func eligibleProfiles(db *gorm.DB, viewer *models.User) *gorm.DB {
 	db = samePlatformProfiles(db, viewer).Where("users.banned = ?", false)
+	db = studentPoolProfiles(db, viewer)
 	if viewer.Platform() == "max" {
 		db = db.Where("users.max_contact <> ''")
 	}
 	return db
+}
+
+const verifiedCandidate = "users.verified_at IS NOT NULL AND users.verified_university_id IS NOT NULL AND users.verified_university_id = users.my_university_id"
+
+func studentPoolProfiles(db *gorm.DB, viewer *models.User) *gorm.DB {
+	if viewer.Platform() == "web" {
+		return db
+	}
+	if viewer.SearchPool == models.SearchPoolVerified {
+		if !viewer.IsStudentVerified() {
+			return db.Where("1 = 0")
+		}
+		return db.Where(verifiedCandidate)
+	}
+	if !viewer.IsStudentVerified() {
+		return db.Where("users.search_pool = ?", models.SearchPoolAll)
+	}
+	return db.Where("users.search_pool = ? OR ("+verifiedCandidate+")", models.SearchPoolAll)
+}
+
+func studentPoolPairAllowed(a, b *models.User) bool {
+	if a.Platform() == "web" && b.Platform() == "web" {
+		return true
+	}
+	if a.SearchPool == models.SearchPoolVerified || b.SearchPool == models.SearchPoolVerified {
+		return a.IsStudentVerified() && b.IsStudentVerified()
+	}
+	return true
 }
