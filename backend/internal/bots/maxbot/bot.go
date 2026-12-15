@@ -48,12 +48,17 @@ const (
 var errInvalidUpdate = errors.New("invalid MAX update")
 
 type Bot struct {
-	DB        *gorm.DB
-	Channel   string
-	Messenger Messenger
-	Client    *Client
-	Secret    string
-	ctx       context.Context
+	DB               *gorm.DB
+	Username         string
+	callbackMessage  *Message
+	callbackID       string
+	callbackAnswered bool
+	screenReanchor   bool
+	Channel          string
+	Messenger        Messenger
+	Client           *Client
+	Secret           string
+	ctx              context.Context
 }
 
 func New(db *gorm.DB, token, secret string) *Bot {
@@ -119,10 +124,18 @@ func (b *Bot) HandleUpdate(u Update) error {
 	if u.UpdateType == "bot_started" && u.User != nil && u.User.IsBot {
 		return nil
 	}
-	return b.handleOnce(u)
+	request := *b
+	return request.handleOnce(u)
 }
 
 func (b *Bot) handleUpdate(u Update) error {
+	b.callbackMessage = nil
+	b.callbackID = ""
+	b.callbackAnswered = false
+	b.screenReanchor = false
+	if err := b.rememberSuggestedName(u); err != nil {
+		return err
+	}
 	if err := b.rememberTelegramUsername(u); err != nil {
 		return err
 	}
@@ -134,6 +147,9 @@ func (b *Bot) handleUpdate(u Update) error {
 		maxID, err := u.User.MaxID()
 		if err != nil {
 			return fmt.Errorf("%w: %v", errInvalidUpdate, err)
+		}
+		if err := b.captureReferral(maxID, u.Payload); err != nil {
+			return err
 		}
 		return b.onStart(maxID, u.User.DisplayName())
 	case "message_created":
@@ -150,6 +166,8 @@ func (b *Bot) handleUpdate(u Update) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", errInvalidUpdate, err)
 		}
+		command := strings.ToLower(strings.TrimSpace(u.Message.Body.Text))
+		b.screenReanchor = command == "/menu" || command == "/start" || command == "/admin" || command == "меню" || command == "☰ меню" || command == "/menu@"+b.Username
 		return b.onMessage(maxID, u.Message.Body)
 	case "message_callback":
 		if u.Callback == nil {
@@ -159,10 +177,14 @@ func (b *Bot) handleUpdate(u Update) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", errInvalidUpdate, err)
 		}
-		if err := b.transport().AnswerCallbackContext(b.context(), u.Callback.CallbackID, ""); err != nil {
-			logx.Error("MAX callback answer failed", err)
+		b.callbackID = u.Callback.CallbackID
+		defer b.confirm("")
+		b.callbackMessage = u.Message
+		err = b.onCallback(maxID, u.Callback.Payload)
+		if err != nil {
+			b.confirm("Не удалось выполнить действие. Попробуй ещё раз.")
 		}
-		return b.onCallback(maxID, u.Callback.Payload)
+		return err
 	default:
 		return nil
 	}
@@ -182,6 +204,9 @@ func (b *Bot) onStart(maxID int64, displayName string) error {
 	if user, err := b.lookupUser(maxID); err == nil {
 		clearVerificationDraft(s)
 		id := user.ID
+		if err := crud.ReviveNotifications(b.DB, id); err != nil {
+			return err
+		}
 		s.UserID = &id
 		s.Step = stepMenu
 		s.PeerUserID = nil
@@ -196,7 +221,22 @@ func (b *Bot) onStart(maxID int64, displayName string) error {
 		if user.Paused {
 			return b.pausedMenu(maxID)
 		}
-		return b.send(maxID, fmt.Sprintf("С возвращением, %s! ✨\nХочешь посмотреть, кто есть в ленте?", user.Name), menuKeyboard())
+		rows := menuKeyboard()
+		if s.FeedPeerID != nil {
+			payload := "menu:feed"
+			if s.FeedInbox {
+				payload = "menu:incoming"
+			}
+			position := 0
+			if s.FeedInbox {
+				position = 1
+			}
+			rows[position] = []Button{CallbackButton("▶️ Продолжить просмотр", payload)}
+		}
+		if s.UndoToken != "" && s.UndoReactionID != nil {
+			rows = append(rows, []Button{CallbackButton("↩️ Вернуть предыдущую", "undo:"+s.UndoToken)})
+		}
+		return b.send(maxID, fmt.Sprintf("С возвращением, %s! ✨\nХочешь посмотреть, кто есть в ленте?", user.Name), rows)
 	} else if !errors.Is(err, crud.ErrNotFound) {
 		return err
 	}
@@ -211,14 +251,23 @@ func (b *Bot) onStart(maxID int64, displayName string) error {
 	if displayName != "" {
 		text += fmt.Sprintf("\nМожешь написать «%s» или выбрать другое имя.", displayName)
 	}
-	return b.send(maxID, text, nil)
+	return b.send(maxID, text, nameButtons(s))
 }
 
-func (b *Bot) onMessage(maxID int64, body Body) error {
+func (b *Bot) onMessage(maxID int64, body Body) (result error) {
 	text := strings.TrimSpace(body.Text)
 	s, err := b.session(maxID)
 	if err != nil {
 		return err
+	}
+	if parts := strings.Fields(text); len(parts) == 2 && parts[0] == "/start" {
+		body.StartPayload = parts[1]
+		text = "/start"
+	}
+	if text == "/start" && body.StartPayload != "" {
+		if err := b.captureReferral(maxID, body.StartPayload); err != nil {
+			return err
+		}
 	}
 	lower := strings.ToLower(text)
 	if lower == "/id" {
@@ -252,11 +301,38 @@ func (b *Bot) onMessage(maxID int64, body Body) error {
 	if handled, err := b.staffInput(s, text); handled || err != nil {
 		return err
 	}
+	if registrationStep(s.Step) || s.Step == stepStart || s.Step == stepEditPhoto {
+		// Text and uploads arrive below the previous prompt. Move only navigation,
+		// then clean up the processed input where the messenger permits it.
+		previous := b.screenReanchor
+		b.screenReanchor = true
+		defer func() {
+			b.screenReanchor = previous
+			if result == nil {
+				b.cleanFormInput(maxID, body)
+			}
+		}()
+	}
+	if lower == "назад" && registrationStep(s.Step) {
+		return b.wizardBack(s, s.Step)
+	}
+	if editingStep(s.Step) {
+		if len(body.Attachments) > 0 {
+			return b.editPrompt(s, "Здесь нужен текст или выбор кнопкой.")
+		}
+		return b.editMessage(s, text)
+	}
+	if s.Step == stepPreview {
+		return b.previewProfile(s)
+	}
 	if s.Step == stepWrite {
 		if s.PeerUserID != nil {
 			return b.showMatch(s, strconv.FormatUint(uint64(*s.PeerUserID), 10))
 		}
 		return b.cancelWrite(s)
+	}
+	if s.Step == "report_text" {
+		return b.reportText(s, body)
 	}
 	if s.Step == stepContact || s.Step == stepRegistrationContact {
 		return b.saveMaxContact(s, body)
@@ -270,18 +346,9 @@ func (b *Bot) onMessage(maxID int64, body Body) error {
 	if isVerificationStep(s.Step) {
 		return b.receiveVerificationPhoto(s, body)
 	}
-	token, images := body.imageToken()
+	_, images := body.imageToken()
 	if s.Step == stepPhoto || s.Step == stepEditPhoto {
-		if images > 1 {
-			return b.askPhoto(s, "В анкете помещается одно фото. Отправь то, которое хочешь оставить.")
-		}
-		if images != 1 || token == "" || len(token) > 4096 {
-			return b.askPhoto(s, "Пришли одно фото как изображение, через галерею.")
-		}
-		if s.Step == stepPhoto {
-			return b.finishOnboarding(s, &token)
-		}
-		return b.updatePhoto(s, token)
+		return b.receivePhotos(s, body)
 	}
 	if images > 0 {
 		if s.Step == stepMenu {
@@ -308,22 +375,11 @@ func (b *Bot) onMessage(maxID int64, body Body) error {
 
 	switch s.Step {
 	case stepName, stepStart, "":
-		if text == "" {
-			return b.send(maxID, b.onboardingPrompt(1, "Напиши имя, которое увидят другие в анкете."), nil)
-		}
-		if len([]rune(text)) > 100 {
-			return b.send(maxID, "Имя не поместилось. Напиши покороче — до 100 символов.", nil)
-		}
-		s.DraftName = text
-		s.Step = stepAge
-		if err := b.saveSession(s); err != nil {
-			return err
-		}
-		return b.send(maxID, b.onboardingPrompt(2, "Сколько тебе лет? Напиши число, например 20."), nil)
+		return b.acceptName(s, text)
 	case stepAge:
 		age, err := strconv.Atoi(text)
 		if err != nil || age < crud.MinAge || age > crud.MaxAge {
-			return b.send(maxID, fmt.Sprintf("Напиши возраст числом, например 20. Здесь можно указать от %d до %d лет.", crud.MinAge, crud.MaxAge), nil)
+			return b.send(maxID, fmt.Sprintf("Напиши возраст числом, например 20. Здесь можно указать от %d до %d лет.", crud.MinAge, crud.MaxAge), wizardButtons(stepAge, nil))
 		}
 		s.DraftAge = age
 		s.Step = stepGender
@@ -339,9 +395,13 @@ func (b *Bot) onMessage(maxID int64, body Body) error {
 		return b.offerUniversities(s, text)
 	case stepSearchMode, stepFilterMode:
 		return b.askSearchMode(maxID, s.Step == stepFilterMode)
+	case stepInterests:
+		return b.askInterests(s, "Выбери кнопками или нажми «Не указывать».")
+	case stepGoal:
+		return b.askGoal(s)
 	case stepBio:
 		if text == "" || len([]rune(text)) > 1000 {
-			return b.send(maxID, "Напиши пару слов о себе (до 1000 символов) или нажми «Без описания».", bioKeyboard())
+			return b.send(maxID, "Расскажи, чем увлекаешься и как любишь проводить время. Можно написать, как предложишь провести первую встречу. Напиши пару слов о себе (до 1000 символов) или нажми «Без описания».", bioKeyboard())
 		}
 		if text != "-" && !strings.EqualFold(text, "пропустить") {
 			s.DraftBio = text
@@ -379,6 +439,22 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 		return b.handleVerification(s, arg)
 	}
 	switch kind {
+	case "edit":
+		return b.editProfile(s, arg)
+	case "edit_uni", "edit_gender":
+		return b.editChoice(s, kind, arg)
+	case "publish":
+		return b.publishProfile(s, arg)
+	case "wizard":
+		action, expected, _ := strings.Cut(arg, ":")
+		if action == "back" {
+			return b.wizardBack(s, expected)
+		}
+		if action == "keep_photo" && s.Step == stepPhoto && s.DraftPhoto != "" {
+			photo := s.DraftPhoto
+			return b.finishOnboarding(s, &photo)
+		}
+		return b.resume(s, staleButtonText)
 	case "gender":
 		if s.Step != stepGender {
 			return b.resume(s, staleButtonText)
@@ -431,6 +507,7 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 			return b.askSearchMode(maxID, s.Step == stepFilterMode)
 		}
 		filterOnly := s.Step == stepFilterMode
+		previousMode := s.DraftSearchMode
 		s.DraftSearchMode = arg
 		if arg == models.SearchModeSelected {
 			if filterOnly {
@@ -438,7 +515,9 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 			} else {
 				s.Step = stepPreferred
 			}
-			s.DraftPreferred = ""
+			if previousMode != models.SearchModeSelected {
+				s.DraftPreferred = ""
+			}
 			if err := b.saveSession(s); err != nil {
 				return err
 			}
@@ -447,11 +526,7 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 		if filterOnly {
 			return b.saveFilter(s)
 		}
-		s.Step = stepBio
-		if err := b.saveSession(s); err != nil {
-			return err
-		}
-		return b.askBio(maxID, "")
+		return b.beginInterests(s)
 	case "pref":
 		if s.Step != stepPreferred && s.Step != stepFilterPref {
 			return b.resume(s, staleButtonText)
@@ -483,11 +558,7 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 		if s.Step == stepFilterPref {
 			return b.saveFilter(s)
 		}
-		s.Step = stepBio
-		if err := b.saveSession(s); err != nil {
-			return err
-		}
-		return b.askBio(maxID, "")
+		return b.beginInterests(s)
 	case "pref_back":
 		if s.Step == stepPreferred {
 			s.Step = stepSearchMode
@@ -532,6 +603,27 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 		return b.handleContact(s, arg)
 	case "block", "more":
 		return b.askBlock(s, arg)
+	case "undo":
+		return b.undoSkip(s, arg)
+	case "report", "report_reason", "report_submit", "report_cancel":
+		return b.handleReport(s, kind, arg)
+	case "contact_confirm", "contact_retry":
+		return b.confirmContact(s, kind, arg)
+	case "interest":
+		return b.interestChoice(s, arg)
+	case "goal":
+		return b.goalChoice(s, arg)
+	case "name":
+		if arg == "use" && s.Step == stepName && s.SuggestedName != "" {
+			return b.acceptName(s, s.SuggestedName)
+		}
+		return b.resume(s, staleButtonText)
+	case "gallery":
+		return b.gallery(s, arg)
+	case "photos":
+		return b.photosAction(s, arg)
+	case "rated":
+		return nil
 	case "like", "skip", "like_back", "skip_in":
 		return b.react(s, arg, kind == "like" || kind == "like_back", kind == "like_back" || kind == "skip_in")
 	case "match":
@@ -561,13 +653,10 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 			return b.beginFilter(s)
 		case "who":
 			return b.beginWhoFilter(s)
+		case "invite":
+			return b.showInvite(s)
 		case "reset":
-			clearDraft(s)
-			s.Step = stepName
-			if err := b.saveSession(s); err != nil {
-				return err
-			}
-			return b.send(maxID, "Старая анкета останется видна, пока не сохранишь новую.\n\n"+b.onboardingPrompt(1, "Какое имя указать в анкете?"), nil)
+			return b.editProfile(s, "home")
 		case "home":
 			return b.onStart(maxID, "")
 		}
@@ -578,9 +667,9 @@ func (b *Bot) onCallback(maxID int64, payload string) error {
 }
 
 func (b *Bot) askGender(maxID int64) error {
-	return b.send(maxID, b.onboardingPrompt(3, "Как указать тебя в анкете?"), [][]Button{
+	return b.send(maxID, b.onboardingPrompt(3, "Как указать тебя в анкете?"), wizardButtons(stepGender, [][]Button{
 		{CallbackButton("Парень", "gender:male"), CallbackButton("Девушка", "gender:female")},
-	})
+	}))
 }
 
 func (b *Bot) askSearchMode(maxID int64, filterOnly bool) error {
@@ -588,19 +677,25 @@ func (b *Bot) askSearchMode(maxID int64, filterOnly bool) error {
 	if filterOnly {
 		text = "Где искать новые анкеты? 🎓"
 	}
-	return b.send(maxID, text, [][]Button{
+	rows := [][]Button{
 		{CallbackButton("В моём учебном заведении", "mode:"+models.SearchModeMyOnly)},
 		{CallbackButton("В выбранных учебных заведениях", "mode:"+models.SearchModeSelected)},
 		{CallbackButton("Во всех учебных заведениях", "mode:"+models.SearchModeAll)},
-	})
+	}
+	if !filterOnly {
+		rows = wizardButtons(stepSearchMode, rows)
+	} else {
+		rows = append(rows, []Button{CallbackButton("В меню", "menu:home")})
+	}
+	return b.send(maxID, text, rows)
 }
 
 func (b *Bot) askUniversity(maxID int64, intro string) error {
-	return b.send(maxID, withIntro(intro, b.onboardingPrompt(5, "Где ты учишься? Напиши название или сокращение вуза или колледжа, например УдГУ или ИПЭК. Можно написать часть названия — предложу близкие варианты.")), nil)
+	return b.send(maxID, withIntro(intro, b.onboardingPrompt(5, "Где ты учишься? Напиши название или сокращение вуза или колледжа, например УдГУ или ИПЭК. Можно написать часть названия — предложу близкие варианты.")), wizardButtons(stepUniversity, nil))
 }
 
 func (b *Bot) askBio(maxID int64, intro string) error {
-	return b.send(maxID, withIntro(intro, b.onboardingPrompt(7, "Хочешь рассказать о себе? Напиши, например, чем любишь заниматься после пар. Можно оставить анкету без описания.")), bioKeyboard())
+	return b.send(maxID, withIntro(intro, b.onboardingPrompt(9, "Расскажи о себе (до 1000 символов).\n\nМожно ответить на один из вопросов:\n• Чем увлекаешься после пар?\n• Как любишь проводить выходные?\n• Как предложишь провести первую встречу?\n\nОписание можно пропустить.")), bioKeyboard())
 }
 
 func (b *Bot) askPreferred(s *models.BotSession, intro string) error {
@@ -608,11 +703,11 @@ func (b *Bot) askPreferred(s *models.BotSession, intro string) error {
 }
 
 func preferredKeyboard() [][]Button {
-	return [][]Button{{CallbackButton("Готово", "pref_done:"), CallbackButton("Назад к фильтрам", "pref_back:")}}
+	return [][]Button{{CallbackButton("Готово · продолжить", "pref_done:")}, {CallbackButton("Назад к фильтрам", "pref_back:")}}
 }
 
 func bioKeyboard() [][]Button {
-	return [][]Button{{CallbackButton("Без описания", "bio_skip:")}}
+	return wizardButtons(stepBio, [][]Button{{CallbackButton("Без описания", "bio_skip:")}})
 }
 
 func withIntro(intro, text string) string {
@@ -623,6 +718,27 @@ func withIntro(intro, text string) string {
 }
 
 func (b *Bot) resume(s *models.BotSession, intro string) error {
+	if s.Step == "report_reason" {
+		return b.reportReasons(s)
+	}
+	if s.Step == "report_confirm" {
+		return b.reportConfirmation(s)
+	}
+	if s.Step == "report_text" {
+		return b.send(s.ExternalID, "Опиши причину жалобы текстом (до 1000 символов).", [][]Button{{CallbackButton("Отмена", "report_cancel:"+s.ReportToken)}})
+	}
+	if s.Step == stepInterests || s.Step == "edit_interests" {
+		return b.askInterests(s, intro)
+	}
+	if s.Step == stepGoal || s.Step == "edit_goal" {
+		return b.askGoal(s)
+	}
+	if editingStep(s.Step) {
+		return b.editPrompt(s, intro)
+	}
+	if s.Step == stepPreview {
+		return b.previewProfile(s)
+	}
 	id := s.ExternalID
 	if strings.HasPrefix(s.Step, deleteStepPrefix) {
 		return b.sendDeleteConfirmation(s)
@@ -634,7 +750,7 @@ func (b *Bot) resume(s *models.BotSession, intro string) error {
 		}
 		return b.send(id, menuText, menuKeyboard())
 	case stepAge:
-		return b.send(id, withIntro(intro, b.onboardingPrompt(2, "Сколько тебе лет? Напиши число, например 20.")), nil)
+		return b.send(id, withIntro(intro, b.onboardingPrompt(2, "Сколько тебе лет? Напиши число, например 20.")), wizardButtons(stepAge, nil))
 	case stepGender:
 		return b.askGender(id)
 	case stepWho, stepWhoFilter:
@@ -660,12 +776,15 @@ func (b *Bot) resume(s *models.BotSession, intro string) error {
 	case stepMenu:
 		return b.send(id, menuText, menuKeyboard())
 	default:
-		return b.send(id, withIntro(intro, b.onboardingPrompt(1, "Как тебя зовут? Напиши имя для анкеты.")), nil)
+		return b.send(id, withIntro(intro, b.onboardingPrompt(1, "Как тебя зовут? Напиши имя для анкеты.")), nameButtons(s))
 	}
 }
 
 func (b *Bot) offerUniversities(s *models.BotSession, query string) error {
 	preferred := s.Step == stepPreferred || s.Step == stepFilterPref
+	if s.Step == stepEditUniversity && (query == "" || len([]rune(query)) > crud.MaxUniversitySearchRunes) {
+		return b.editPrompt(s, "Напиши название вуза или колледжа.")
+	}
 	if query == "" || len([]rune(query)) > crud.MaxUniversitySearchRunes {
 		if preferred {
 			return b.askPreferred(s, "Напиши название или сокращение вуза или колледжа, например УдГУ или ИПЭК.")
@@ -681,7 +800,11 @@ func (b *Bot) offerUniversities(s *models.BotSession, query string) error {
 		if preferred {
 			return b.send(s.ExternalID, text, preferredKeyboard())
 		}
-		return b.send(s.ExternalID, text, nil)
+		rows := wizardButtons(stepUniversity, nil)
+		if s.Step == stepEditUniversity {
+			rows = [][]Button{{CallbackButton("← Назад", "edit:home")}}
+		}
+		return b.send(s.ExternalID, text, rows)
 	}
 	ids := make([]uint, 0, len(unis))
 	for _, u := range unis {
@@ -692,6 +815,9 @@ func (b *Bot) offerUniversities(s *models.BotSession, query string) error {
 		return err
 	}
 	prefix := "uni"
+	if s.Step == stepEditUniversity {
+		prefix = "edit_uni"
+	}
 	if preferred {
 		prefix = "pref"
 	}
@@ -708,6 +834,10 @@ func (b *Bot) offerUniversities(s *models.BotSession, query string) error {
 	}
 	if preferred {
 		rows = append(rows, preferredKeyboard()...)
+	} else if s.Step == stepEditUniversity {
+		rows = append(rows, []Button{CallbackButton("← Назад", "edit:home")})
+	} else {
+		rows = wizardButtons(stepUniversity, rows)
 	}
 	return b.send(s.ExternalID, "Выбери учебное заведение из подходящих и похожих вариантов.\nРядом — число зарегистрированных в этом мессенджере, включая анкеты на паузе. Заблокированные не учитываются. Размер ленты зависит также от возраста, пола и фильтров:", rows)
 }
@@ -721,19 +851,11 @@ func (b *Bot) finishOnboarding(s *models.BotSession, photoToken *string) error {
 	if photoToken == nil || strings.TrimSpace(*photoToken) == "" {
 		return b.askPhoto(s, "Фото обязательно: без него анкету нельзя опубликовать.")
 	}
-	user, err := b.saveProfile(s, photoToken)
-	if err != nil {
-		logx.Error("MAX profile save failed", err)
-		return b.askPhoto(s, "Не удалось сохранить анкету. Попробуй отправить фото ещё раз.")
+	s.DraftPhoto = *photoToken
+	if len(s.DraftPhotos) == 0 {
+		s.DraftPhotos = []models.ProfilePhoto{{Token: *photoToken}}
 	}
-	id := user.ID
-	s.UserID = &id
-	s.Step = stepMenu
-	if err := b.saveSession(s); err != nil {
-		return err
-	}
-	text := "Анкета с фото готова! ✨\nМожешь посмотреть, кто есть в ленте, или сначала открыть свою анкету."
-	return b.send(s.ExternalID, text, menuKeyboard())
+	return b.previewProfile(s)
 }
 
 func (b *Bot) saveProfile(s *models.BotSession, photoToken *string) (*models.User, error) {
@@ -752,10 +874,11 @@ func (b *Bot) saveProfile(s *models.BotSession, photoToken *string) (*models.Use
 	prefs := parseIDs(s.DraftPreferred)
 	if s.UserID != nil {
 		in := crud.UpdateUserInput{
-			Name:                   &s.DraftName,
-			Age:                    &s.DraftAge,
-			Gender:                 &s.DraftGender,
-			Bio:                    &s.DraftBio,
+			Name:      &s.DraftName,
+			Age:       &s.DraftAge,
+			Gender:    &s.DraftGender,
+			Bio:       &s.DraftBio,
+			Interests: &s.DraftInterests, Goal: &s.DraftGoal, Photos: &s.DraftPhotos,
 			MaxPhotoToken:          b.photoUpdate(photoToken).MaxPhotoToken,
 			TelegramPhotoID:        b.photoUpdate(photoToken).TelegramPhotoID,
 			MyUniversityID:         s.DraftUniversityID,
@@ -773,11 +896,12 @@ func (b *Bot) saveProfile(s *models.BotSession, photoToken *string) (*models.Use
 		return crud.UpdateUser(b.DB, *s.UserID, in)
 	}
 	in := crud.CreateUserInput{
-		MaxID:                  &maxID,
-		Name:                   s.DraftName,
-		Age:                    s.DraftAge,
-		Gender:                 s.DraftGender,
-		Bio:                    s.DraftBio,
+		MaxID:     &maxID,
+		Name:      s.DraftName,
+		Age:       s.DraftAge,
+		Gender:    s.DraftGender,
+		Bio:       s.DraftBio,
+		Interests: s.DraftInterests, Goal: s.DraftGoal, Photos: s.DraftPhotos,
 		MyUniversityID:         s.DraftUniversityID,
 		SearchMode:             mode,
 		SearchGender:           s.DraftSearchGender,
@@ -850,16 +974,23 @@ func (b *Bot) saveFilter(s *models.BotSession) error {
 	case models.SearchModeSelected:
 		text = "Теперь в ленте будут анкеты из выбранных учебных заведений."
 	}
+	b.confirm("Настройки сохранены")
 	return b.send(s.ExternalID, text, menuKeyboard())
 }
 
 func clearDraft(s *models.BotSession) {
+	s.DraftPhoto = ""
+	s.DraftPhotos = []models.ProfilePhoto{}
+	s.DraftInterests = []string{}
+	s.DraftGoal = ""
+	s.PreviewToken = ""
 	s.DraftName = ""
 	s.DraftAge = 0
 	s.DraftGender = ""
 	s.DraftSearchGender = ""
 	s.DraftBio = ""
 	s.DraftContact = ""
+	s.PendingContact, s.ContactToken = "", ""
 	s.DraftUniversityID = nil
 	s.DraftSearchMode = ""
 	s.DraftPreferred = ""
@@ -890,7 +1021,7 @@ func (b *Bot) showNext(s *models.BotSession) error {
 	if err := b.leaveWrite(s); err != nil {
 		return err
 	}
-	next, err := crud.GetNextProfile(b.DB, user.ID)
+	next, err := b.pendingCandidate(s, user.ID, false)
 	if errors.Is(err, crud.ErrNotLaunched) {
 		_, err = b.datingBlocked(s.ExternalID)
 		return err
@@ -904,20 +1035,14 @@ func (b *Bot) showNext(s *models.BotSession) error {
 	if errors.Is(err, crud.ErrNoProfiles) {
 		s.Step = stepMenu
 		_ = b.saveSession(s)
-		return b.send(s.ExternalID, "Новых анкет по твоим настройкам пока нет. Попробуй расширить поиск или загляни позже.", [][]Button{
-			{CallbackButton("Где искать", "menu:filter"), CallbackButton("Кого искать", "menu:who")},
-			{CallbackButton("Проверить ещё раз", "menu:feed"), CallbackButton("В меню", "menu:home")},
-		})
+		return b.emptyFeed(s, user.ID)
 	}
 	if err != nil {
 		return err
 	}
 	s.Step = stepMenu
 	_ = b.saveSession(s)
-	return b.sendProfile(s.ExternalID, next, "", [][]Button{
-		{CallbackButton("❤️", fmt.Sprintf("like:%d", next.ID)), CallbackButton("👎", fmt.Sprintf("skip:%d", next.ID))},
-		{blockButton(next.ID), CallbackButton("В меню", "menu:home")},
-	})
+	return b.sendAssessment(s, next, false)
 }
 
 func (b *Bot) appUser(s *models.BotSession) (*models.User, error) {
@@ -970,7 +1095,12 @@ func (b *Bot) saveSession(s *models.BotSession) error {
 	if !isVerificationStep(s.Step) {
 		clearVerificationDraft(s)
 	}
-	return b.DB.Model(s).Select("*").Omit("id", "created_at").Updates(s).Error
+	return b.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(s).Select("*").Omit("id", "created_at", "funnel_mask", "feed_peer_id", "feed_inbox", "feed_message", "undo_reaction_id", "undo_token", "undo_inbox", "undo_message").Updates(s).Error; err != nil {
+			return err
+		}
+		return b.sessionFunnel(tx, s)
+	})
 }
 
 func (b *Bot) send(userID int64, text string, keyboard [][]Button) error {
@@ -980,15 +1110,21 @@ func (b *Bot) send(userID int64, text string, keyboard [][]Button) error {
 		return err
 	}
 	mainMenu := false
+	hasFeed := false
+	hasProfile := false
 	for _, row := range keyboard {
 		for _, button := range row {
 			if button.Payload == "menu:profile" {
-				mainMenu = true
+				hasProfile = true
+			}
+			if button.Payload == "menu:feed" {
+				hasFeed = true
 			}
 		}
 	}
+	mainMenu = hasFeed && hasProfile
 	if mainMenu || strings.HasPrefix(text, "Привет! Это Студак") {
-		stats, err := crud.RegisteredUsers(b.DB)
+		stats, err := crud.VisibleRegisteredUsers(b.DB)
 		if err != nil {
 			return err
 		}
@@ -1012,7 +1148,7 @@ func (b *Bot) send(userID int64, text string, keyboard [][]Button) error {
 			keyboard = append(keyboard, []Button{CallbackButton("Админка", "admin:home")})
 		}
 	}
-	if err := b.transport().SendContext(b.context(), userID, text, keyboard); err != nil {
+	if err := b.sendScreen(userID, text, keyboard, nil); err != nil {
 		logx.Error(fmt.Sprintf("MAX send to user %d failed", userID), err)
 		return err
 	}
@@ -1032,6 +1168,7 @@ func menuKeyboard() [][]Button {
 		{CallbackButton("💌 Лайки", "menu:incoming"), CallbackButton("Моя анкета", "menu:profile")},
 		{CallbackButton(verificationButtonLabel, "verify:home")},
 		{CallbackButton("Где искать", "menu:filter"), CallbackButton("Кого искать", "menu:who")},
+		{CallbackButton("Пригласить друзей", "menu:invite")},
 		{CallbackButton("⚙️ Настройки", "privacy:home")},
 	}
 }
@@ -1062,6 +1199,18 @@ func formatProfile(u *models.User) string {
 	fmt.Fprintf(&b, "\n🎓 %s", uni)
 	if u.IsStudentVerified() {
 		b.WriteString("\n✅ Учёба подтверждена")
+	}
+	if u.Goal != "" {
+		fmt.Fprintf(&b, "\nИщет: %s", crud.GoalLabels[u.Goal])
+	}
+	names := []string{}
+	for _, tag := range u.Interests {
+		if label := crud.InterestLabels[tag]; label != "" {
+			names = append(names, label)
+		}
+	}
+	if len(names) > 0 {
+		fmt.Fprintf(&b, "\nИнтересы: %s", strings.Join(names, ", "))
 	}
 	if strings.TrimSpace(u.Bio) != "" {
 		fmt.Fprintf(&b, "\n\n%s", u.Bio)

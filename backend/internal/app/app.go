@@ -23,6 +23,7 @@ import (
 	"studak/internal/bots"
 	"studak/internal/bots/maxbot"
 	"studak/internal/bots/telegrambot"
+	"studak/internal/crud"
 	"studak/internal/database"
 )
 
@@ -62,13 +63,32 @@ func Run() error {
 		return fmt.Errorf("seed: %w", err)
 	}
 
+	catalogCtx, cancelCatalog := context.WithTimeout(context.Background(), 10*time.Second)
+	db, err = crud.EnableUniversityCatalog(catalogCtx, db)
+	cancelCatalog()
+	if err != nil {
+		return fmt.Errorf("university catalog: %w", err)
+	}
+	countCtx, stopCounts := context.WithCancel(context.Background())
+	defer stopCounts()
+	initialCountsCtx, cancelInitialCounts := context.WithTimeout(countCtx, 10*time.Second)
+	db, counts, err := crud.EnableUserCountCache(initialCountsCtx, db)
+	cancelInitialCounts()
+	if err != nil {
+		return fmt.Errorf("initialize user counts: %w", err)
+	}
+	go counts.Run(countCtx, crud.UserCountReconcileInterval)
+	go maxbot.RunMaintenance(countCtx, db)
+
 	var maxBot *maxbot.Bot
 	if cfg.MaxToken != "" {
 		maxBot = maxbot.New(db, cfg.MaxToken, cfg.MaxSecret)
+		maxBot.Username = strings.TrimSpace(os.Getenv("MAX_BOT_USERNAME"))
 	}
 	var telegramBot *telegrambot.Bot
 	if cfg.TelegramToken != "" {
 		telegramBot = telegrambot.New(db, cfg.TelegramToken, cfg.TelegramSecret)
+		telegramBot.Engine.Username = strings.TrimSpace(os.Getenv("TG_BOT_USERNAME"))
 	}
 	router := api.NewRouter(db, api.Config{
 		AllowedOrigins: cfg.AllowedOrigins,

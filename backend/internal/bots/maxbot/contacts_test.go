@@ -37,7 +37,7 @@ func TestMaxContactInputAndDisclosure(t *testing.T) {
 			sent[r.URL.Query().Get("user_id")] = string(raw)
 			mu.Unlock()
 		}
-		_, _ = io.WriteString(w, `{"success":true}`)
+		_, _ = io.WriteString(w, `{"success":true,"message":{"body":{"mid":"fake-menu"}}}`)
 	}))
 	defer api.Close()
 	bot := New(db, "fake-token", "fake-secret")
@@ -60,6 +60,7 @@ func TestMaxContactInputAndDisclosure(t *testing.T) {
 	}
 	link := "https://max.ru/u/aliceOpaqueToken"
 	must(bot.onMessage(first, Body{Text: link}))
+	confirmTestContact(t, bot, first)
 	user, err := crud.GetUserByMaxID(db, first)
 	must(err)
 	if user.MaxContact != link {
@@ -90,14 +91,30 @@ func TestMaxContactInputAndDisclosure(t *testing.T) {
 		t.Fatal("stale remove action erased mandatory contact")
 	}
 	must(bot.onMessage(first, Body{Text: "8 (999) 123-45-67"}))
+	confirmTestContact(t, bot, first)
 	must(bot.onCallback(second, fmt.Sprintf("match:%d", me.ID)))
 	if strings.Contains(last("502"), "+79991234567") {
 		t.Fatal("stale match button disclosed the updated phone")
 	}
 	must(bot.onCallback(first, "contact:edit"))
 	must(bot.onMessage(first, Body{Text: "https://t.me/alice_test"}))
+	confirmTestContact(t, bot, first)
 	must(bot.onCallback(second, fmt.Sprintf("match:%d", me.ID)))
 	if strings.Contains(last("502"), "https://t.me/alice_test") {
 		t.Fatal("stale match button disclosed the updated Telegram contact")
+	}
+}
+
+func confirmTestContact(t *testing.T, bot *Bot, id int64) {
+	t.Helper()
+	s, err := bot.session(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ContactToken == "" || s.PendingContact == "" {
+		t.Fatal("missing contact confirmation")
+	}
+	if err := bot.onCallback(id, "contact_confirm:"+s.ContactToken); err != nil {
+		t.Fatal(err)
 	}
 }

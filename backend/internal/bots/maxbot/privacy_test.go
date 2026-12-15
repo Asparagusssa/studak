@@ -48,13 +48,13 @@ func TestProfilePrivacyInMax(t *testing.T) {
 	var sentToA []string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if r.URL.Path == "/messages" && r.URL.Query().Get("user_id") == "101" {
+		if r.URL.Path == "/messages" && (r.URL.Query().Get("user_id") == "101" || r.URL.Query().Get("message_id") == "fake-menu-101") {
 			mu.Lock()
 			sentToA = append(sentToA, string(raw))
 			mu.Unlock()
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = fmt.Fprintf(w, `{"success":true,"message":{"body":{"mid":"fake-menu-%s"}}}`, r.URL.Query().Get("user_id"))
 	}))
 	t.Cleanup(api.Close)
 	bot := New(db, "fake-token", "fake-secret")

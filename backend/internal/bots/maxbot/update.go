@@ -8,6 +8,7 @@ import (
 )
 
 type Update struct {
+	Payload    string    `json:"payload"`
 	UpdateType string    `json:"update_type"`
 	Timestamp  int64     `json:"timestamp"`
 	ChatID     int64     `json:"chat_id"`
@@ -51,9 +52,11 @@ type Recipient struct {
 }
 
 type Body struct {
-	Mid         string       `json:"mid"`
-	Text        string       `json:"text"`
-	Attachments []Attachment `json:"attachments"`
+	MediaGroupID string       `json:"media_group_id,omitempty"`
+	StartPayload string       `json:"-"`
+	Mid          string       `json:"mid"`
+	Text         string       `json:"text"`
+	Attachments  []Attachment `json:"attachments"`
 }
 
 type Attachment struct {
@@ -97,6 +100,7 @@ func ParseUpdates(body []byte) []Update {
 	}
 
 	var envelope struct {
+		Payload    string   `json:"payload"`
 		UpdateType string   `json:"update_type"`
 		Updates    []Update `json:"updates"`
 	}

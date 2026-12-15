@@ -3,6 +3,7 @@ package maxbot
 import (
 	"errors"
 	"fmt"
+	"gorm.io/gorm"
 	"strconv"
 	"strings"
 
@@ -52,9 +53,9 @@ func (b *Bot) rememberTelegramUsername(update Update) error {
 }
 
 func (b *Bot) onboardingPrompt(step int, text string) string {
-	total := 8
+	total := 10
 	if b.channel() == channelMax {
-		total = 9
+		total = 11
 	}
 	return fmt.Sprintf("%d/%d · %s", step, total, text)
 }
@@ -87,6 +88,7 @@ func (b *Bot) beginRegistrationContact(s *models.BotSession, intro string) error
 		return b.beginPhoto(s, stepPhoto)
 	}
 	s.Step, s.PeerUserID = stepRegistrationContact, nil
+	s.PendingContact, s.ContactToken = "", ""
 	if err := b.saveSession(s); err != nil {
 		return err
 	}
@@ -106,6 +108,7 @@ func (b *Bot) handleContact(s *models.BotSession, action string) error {
 	switch action {
 	case "edit":
 		s.Step, s.PeerUserID = stepContact, nil
+		s.PendingContact, s.ContactToken = "", ""
 		if err := b.saveSession(s); err != nil {
 			return err
 		}
@@ -119,10 +122,14 @@ func (b *Bot) handleContact(s *models.BotSession, action string) error {
 }
 
 func (b *Bot) askMaxContact(s *models.BotSession, intro string) error {
+	if s.PendingContact != "" && s.ContactToken != "" {
+		return b.showContactConfirmation(s)
+	}
 	text := "Укажи контакт для связи: номер с кодом страны, ссылку на Telegram или личную ссылку MAX.\n\nНапример: +79991234567, https://t.me/username или https://max.ru/u/…\n\nКонтакт обязателен и будет доступен собеседнику только после взаимного лайка."
 	var rows [][]Button
 	if s.Step == stepRegistrationContact {
-		text = b.onboardingPrompt(8, text)
+		text = b.onboardingPrompt(10, text)
+		rows = wizardButtons(stepRegistrationContact, nil)
 	} else {
 		rows = [][]Button{{CallbackButton("Назад к анкете", "menu:profile")}}
 	}
@@ -132,13 +139,21 @@ func (b *Bot) askMaxContact(s *models.BotSession, intro string) error {
 func (b *Bot) saveMaxContact(s *models.BotSession, body Body) error {
 	contact, valid := models.NormalizeMaxContact(body.Text)
 	if b.channel() != channelMax || len(body.Attachments) != 0 || !valid {
+		s.PendingContact, s.ContactToken = "", ""
+		if err := b.saveSession(s); err != nil {
+			return err
+		}
 		return b.askMaxContact(s, "Не получилось распознать контакт. Пришли один номер телефона или личную ссылку на Telegram/MAX.")
 	}
-	if s.Step == stepRegistrationContact {
-		s.DraftContact = contact
-		return b.beginPhoto(s, stepPhoto)
+	token, err := newActionToken()
+	if err != nil {
+		return err
 	}
-	return b.updateMaxContact(s, contact)
+	s.PendingContact, s.ContactToken = contact, token
+	if err := b.saveSession(s); err != nil {
+		return err
+	}
+	return b.showContactConfirmation(s)
 }
 
 func (b *Bot) updateMaxContact(s *models.BotSession, contact string) error {
@@ -150,7 +165,15 @@ func (b *Bot) updateMaxContact(s *models.BotSession, contact string) error {
 	if err != nil {
 		return err
 	}
-	user, err = crud.UpdateUser(b.DB, user.ID, crud.UpdateUserInput{MaxContact: &contact})
+	err = b.DB.Transaction(func(tx *gorm.DB) error {
+		updated, err := crud.UpdateUser(tx, user.ID, crud.UpdateUserInput{MaxContact: &contact})
+		if err != nil {
+			return err
+		}
+		user = updated
+		s.Step, s.PeerUserID = stepMenu, nil
+		return tx.Model(s).Select("step", "peer_user_id", "pending_contact", "contact_token").Updates(s).Error
+	})
 	if err != nil {
 		return err
 	}
@@ -158,5 +181,43 @@ func (b *Bot) updateMaxContact(s *models.BotSession, contact string) error {
 	if err := b.saveSession(s); err != nil {
 		return err
 	}
+	b.confirm("Контакт сохранён")
 	return b.sendOwn(s, user, "Контакт сохранён. Он будет доступен только после взаимного лайка.")
+}
+
+func (b *Bot) showContactConfirmation(s *models.BotSession) error {
+	text := "Проверь контакт: " + s.PendingContact + "\n\nПосле взаимности собеседник получит именно его."
+	rows := [][]Button{}
+	if strings.HasPrefix(s.PendingContact, "https://") {
+		text += "\nОткрой ссылку и убедись, что она ведёт на твой профиль."
+		rows = append(rows, []Button{{Type: "link", Text: "Проверить ссылку", URL: s.PendingContact}})
+	} else {
+		text += "\nПроверь код страны и все цифры номера."
+	}
+	rows = append(rows, []Button{CallbackButton("Да, это мой контакт", "contact_confirm:"+s.ContactToken)}, []Button{CallbackButton("Исправить", "contact_retry:"+s.ContactToken)})
+	return b.send(s.ExternalID, text, rows)
+}
+func (b *Bot) confirmContact(s *models.BotSession, kind, token string) error {
+	if b.channel() != channelMax || (s.Step != stepContact && s.Step != stepRegistrationContact) || token == "" || token != s.ContactToken || s.PendingContact == "" {
+		b.confirm("Эта кнопка уже устарела")
+		return b.resume(s, staleButtonText)
+	}
+	contact := s.PendingContact
+	s.PendingContact, s.ContactToken = "", ""
+	if kind == "contact_retry" {
+		if err := b.saveSession(s); err != nil {
+			return err
+		}
+		return b.askMaxContact(s, "")
+	}
+	if s.Step == stepRegistrationContact {
+		s.DraftContact = contact
+		if err := b.saveSession(s); err != nil {
+			return err
+		}
+		b.confirm("Контакт подтверждён")
+		return b.beginPhoto(s, stepPhoto)
+	}
+	// Updating the profile and consuming the confirmation must commit together.
+	return b.updateMaxContact(s, contact)
 }

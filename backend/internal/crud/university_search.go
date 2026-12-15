@@ -23,14 +23,15 @@ func SearchUniversities(db *gorm.DB, query string) ([]models.University, error) 
 	if utf8.RuneCountInString(query) > MaxUniversitySearchRunes {
 		return nil, invalid("university search query is too long")
 	}
-	universities := []models.University{}
-	q := db.Order("name")
-	if query == "" {
-		q = q.Limit(universitySearchLimit)
-	}
-	if err := q.Find(&universities).Error; err != nil {
+	entries, err := universityEntries(db, query == "")
+	if err != nil {
 		return nil, err
 	}
+	universities := make([]models.University, 0, len(entries))
+	for _, entry := range entries {
+		universities = append(universities, entry.University)
+	}
+
 	if query == "" {
 		return universities, nil
 	}
@@ -43,9 +44,9 @@ func SearchUniversities(db *gorm.DB, query string) ([]models.University, error) 
 		score      int
 	}
 	matches := make([]match, 0, len(universities))
-	for _, university := range universities {
-		if score, ok := universityScore(university, query); ok {
-			matches = append(matches, match{university, score})
+	for _, entry := range entries {
+		if score, ok := normalizedUniversityScore(entry.Short, entry.Full, query); ok {
+			matches = append(matches, match{entry.University, score})
 		}
 	}
 	sort.SliceStable(matches, func(i, j int) bool { return matches[i].score < matches[j].score })
@@ -64,7 +65,9 @@ func normalizeUniversityName(value string) string {
 }
 
 func universityScore(university models.University, query string) (int, bool) {
-	short, full := normalizeUniversityName(university.ShortName), normalizeUniversityName(university.Name)
+	return normalizedUniversityScore(normalizeUniversityName(university.ShortName), normalizeUniversityName(university.Name), query)
+}
+func normalizedUniversityScore(short, full, query string) (int, bool) {
 	compact := strings.ReplaceAll(query, " ", "")
 	if query == short || query == full {
 		return 0, true

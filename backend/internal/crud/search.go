@@ -33,32 +33,9 @@ func getNextProfile(db *gorm.DB, userID uint, priorityFirst bool) (*models.User,
 		return nil, ErrProfilePaused
 	}
 
-	reacted := excludedReactions(db, me.ID)
-
-	q := eligibleProfiles(excludeBlocked(db.Model(&models.User{}), me.ID), me).
-		Where("users.id <> ? AND users.paused = ?", me.ID, false).
-		Where("users.id NOT IN (?)", reacted).
-		Where(`NOT EXISTS (SELECT 1 FROM likes AS pending WHERE pending.from_user_id = users.id AND pending.to_user_id = ? AND pending.is_mutual = ?)`, me.ID, true).
-		Where("users.age BETWEEN ? AND ?", max(MinAge, me.Age-2), min(MaxAge, me.Age+2))
-
-	if me.SearchGender == models.SearchGenderFemale || me.SearchGender == models.SearchGenderMale {
-		q = q.Where("users.gender = ?", me.SearchGender)
-	}
-
-	switch me.SearchMode {
-	case models.SearchModeMyOnly:
-		if me.MyUniversityID == nil {
-			return nil, ErrNoProfiles
-		}
-		q = q.Where("users.my_university_id = ?", *me.MyUniversityID)
-	case models.SearchModeSelected:
-		preferred := db.Table("user_preferred_universities").
-			Select("university_id").
-			Where("user_id = ?", me.ID)
-		q = q.Where("users.my_university_id IN (?)", preferred)
-	case models.SearchModeAll:
-	default:
-		return nil, invalid("unknown search_mode %q", me.SearchMode)
+	q, err := feedCandidates(db, me, true)
+	if err != nil {
+		return nil, err
 	}
 
 	var maxID uint
@@ -119,4 +96,35 @@ func randomPivot(maxID uint) (uint, error) {
 		return 0, err
 	}
 	return uint(n.Uint64()) + 1, nil
+}
+
+func feedCandidates(db *gorm.DB, me *models.User, excludeReactions bool) (*gorm.DB, error) {
+	q := eligibleProfiles(excludeBlocked(db.Model(&models.User{}), me.ID), me).
+		Where("users.id <> ? AND users.paused = ?", me.ID, false).
+		Where("users.age BETWEEN ? AND ?", max(MinAge, me.Age-2), min(MaxAge, me.Age+2))
+
+	if me.SearchGender == models.SearchGenderFemale || me.SearchGender == models.SearchGenderMale {
+		q = q.Where("users.gender = ?", me.SearchGender)
+	}
+
+	switch me.SearchMode {
+	case models.SearchModeMyOnly:
+		if me.MyUniversityID == nil {
+			return nil, ErrNoProfiles
+		}
+		q = q.Where("users.my_university_id = ?", *me.MyUniversityID)
+	case models.SearchModeSelected:
+		preferred := db.Table("user_preferred_universities").
+			Select("university_id").
+			Where("user_id = ?", me.ID)
+		q = q.Where("users.my_university_id IN (?)", preferred)
+	case models.SearchModeAll:
+	default:
+		return nil, invalid("unknown search_mode %q", me.SearchMode)
+	}
+
+	if excludeReactions {
+		q = q.Where("users.id NOT IN (?)", excludedReactions(db, me.ID)).Where(`NOT EXISTS (SELECT 1 FROM likes AS pending WHERE pending.from_user_id = users.id AND pending.to_user_id = ? AND pending.is_mutual = ?)`, me.ID, true)
+	}
+	return q, nil
 }

@@ -33,9 +33,23 @@ func TestMaxAndTelegramNativeScenarioParity(t *testing.T) {
 		db := testDB(t)
 		var mu sync.Mutex
 		var messages []view
+		normalize := func(data string) string {
+			// Single-use tokens differ between independent sessions.
+			if action, token, ok := strings.Cut(data, ":"); ok && (action == "publish" || action == "undo") {
+				if len(token) != 32 {
+					t.Errorf("invalid %s token length: %d", action, len(token))
+				}
+				return action + ":<token>"
+			}
+			return data
+		}
 		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			mid := len(messages) + 1000
 			var body struct {
 				Text, Caption string
+				Media         struct{ Media, Caption string }
 				Photo         string
 				ChatID        int64 `json:"chat_id"`
 				Markup        struct {
@@ -51,15 +65,19 @@ func TestMaxAndTelegramNativeScenarioParity(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
 			}
-			if r.URL.Path == "/messages" || strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/sendPhoto") {
+			if (r.URL.Path == "/messages" && r.Method != http.MethodDelete) ||
+				strings.HasSuffix(r.URL.Path, "/editMessageText") || strings.HasSuffix(r.URL.Path, "/editMessageMedia") || strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/sendPhoto") {
 				v := view{Text: body.Text, Photo: body.Photo != ""}
+				if body.Media.Media != "" {
+					v.Text, v.Photo = body.Media.Caption, true
+				}
 				if v.Text == "" {
 					v.Text = body.Caption
 				}
 				for _, row := range body.Markup.Rows {
 					var buttons [][3]string
 					for _, b := range row {
-						buttons = append(buttons, [3]string{b.Text, b.Data, b.URL})
+						buttons = append(buttons, [3]string{b.Text, normalize(b.Data), b.URL})
 					}
 					v.Buttons = append(v.Buttons, buttons)
 				}
@@ -73,22 +91,21 @@ func TestMaxAndTelegramNativeScenarioParity(t *testing.T) {
 					for _, row := range attachment.Payload.Rows {
 						var buttons [][3]string
 						for _, b := range row {
-							buttons = append(buttons, [3]string{b.Text, b.Payload, b.URL})
+							buttons = append(buttons, [3]string{b.Text, normalize(b.Payload), b.URL})
 						}
 						v.Buttons = append(v.Buttons, buttons)
 					}
 				}
 				// MAX has one extra mandatory contact step before the photo.
 				// Compare the remaining prompts independently of their counters.
-				v.Text = strings.ReplaceAll(v.Text, "9/9 ·", "8/8 ·")
-				v.Text = strings.ReplaceAll(v.Text, "/9 ·", "/8 ·")
+				v.Text = strings.ReplaceAll(v.Text, "\nКонтакт после взаимности: https://max.ru/u/annaTestContact", "")
+				v.Text = strings.ReplaceAll(v.Text, "11/11 ·", "10/10 ·")
+				v.Text = strings.ReplaceAll(v.Text, "/11 ·", "/10 ·")
 				v.Text = strings.ReplaceAll(v.Text, " · в Telegram: ", " · в мессенджере: ")
 				v.Text = strings.ReplaceAll(v.Text, " · в MAX: ", " · в мессенджере: ")
-				mu.Lock()
 				messages = append(messages, v)
-				mu.Unlock()
 			}
-			_, _ = io.WriteString(w, `{"ok":true,"success":true}`)
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d},"success":true,"message":{"body":{"mid":"%d"}}}`, mid, mid)
 		}))
 		t.Cleanup(api.Close)
 		tg := New(db, "123:fake", "tg-secret")
@@ -149,7 +166,7 @@ func TestMaxAndTelegramNativeScenarioParity(t *testing.T) {
 		if err := db.Where("short_name = ?", "УдГУ").First(&university).Error; err != nil {
 			t.Fatal(err)
 		}
-		for _, a := range []action{{callback: fmt.Sprintf("uni:%d", university.ID)}, {callback: "mode:all"}, {callback: "bio_skip:"}} {
+		for _, a := range []action{{callback: fmt.Sprintf("uni:%d", university.ID)}, {callback: "mode:all"}, {callback: "interest:skip"}, {callback: "goal:skip"}, {callback: "bio_skip:"}} {
 			post(a)
 		}
 		if channel == "max" {
@@ -161,9 +178,23 @@ func TestMaxAndTelegramNativeScenarioParity(t *testing.T) {
 			messages = messages[:len(messages)-1]
 			mu.Unlock()
 			post(action{text: "https://max.ru/u/annaTestContact"})
+			mu.Lock()
+			confirm := messages[len(messages)-1]
+			messages = messages[:len(messages)-1]
+			mu.Unlock()
+			if len(confirm.Buttons) < 2 || len(confirm.Buttons[1]) == 0 || !strings.HasPrefix(confirm.Buttons[1][0][1], "contact_confirm:") {
+				t.Fatalf("missing MAX contact confirmation: %+v", confirm)
+			}
+			post(action{callback: confirm.Buttons[1][0][1]})
 		}
 		post(action{callback: "photo:skip"})
 		post(action{text: "PHOTO"})
+		post(action{callback: "photos:done"})
+		var preview models.BotSession
+		if err := db.Where("channel = ? AND external_id = ?", channel, 101).First(&preview).Error; err != nil || preview.PreviewToken == "" {
+			t.Fatalf("%s preview missing: %v", channel, err)
+		}
+		post(action{callback: "publish:" + preview.PreviewToken})
 		peerID := int64(202)
 		input := crud.CreateUserInput{Name: "Борис", Age: 22, Gender: "male", MyUniversityID: &university.ID}
 		if channel == "max" {

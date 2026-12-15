@@ -22,7 +22,7 @@ func TestWebhookReplayAndParallelOnboarding(t *testing.T) {
 		t.Fatal(err)
 	}
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"success":true}`)
+		_, _ = io.WriteString(w, `{"success":true,"message":{"body":{"mid":"fake-menu"}}}`)
 	}))
 	t.Cleanup(mock.Close)
 	b := New(db, "fake", "test-secret")
@@ -113,7 +113,10 @@ func TestGroupCallbackMustNotChangeProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sends int
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sends++; _, _ = io.WriteString(w, `{"success":true}`) }))
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sends++
+		_, _ = io.WriteString(w, `{"success":true,"message":{"body":{"mid":"fake-menu"}}}`)
+	}))
 	defer mock.Close()
 	b := New(db, "fake", "secret")
 	b.Client.BaseURL, b.Client.HTTP = mock.URL, mock.Client()
@@ -173,7 +176,7 @@ func TestPhotoFallbackPreservesButtons(t *testing.T) {
 		if bytes.Contains(raw, []byte(`"type":"image"`)) || !bytes.Contains(raw, []byte("menu:home")) {
 			t.Errorf("fallback lost keyboard or retained failed attachment: %s", raw)
 		}
-		_, _ = io.WriteString(w, `{"success":true}`)
+		_, _ = io.WriteString(w, `{"success":true,"message":{"body":{"mid":"fake-menu"}}}`)
 	}))
 	defer mock.Close()
 	b := New(db, "fake", "secret")

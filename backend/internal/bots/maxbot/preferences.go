@@ -17,6 +17,9 @@ func (b *Bot) askWho(s *models.BotSession) error {
 		text = "Кого показать в ленте?"
 		rows = append(rows, []Button{CallbackButton("В меню", "menu:home")})
 	}
+	if s.Step == stepWho {
+		rows = wizardButtons(stepWho, rows)
+	}
 	return b.send(s.ExternalID, text, rows)
 }
 
@@ -53,5 +56,6 @@ func (b *Bot) saveWhoFilter(s *models.BotSession, gender string) error {
 	case models.SearchGenderMale:
 		text = "Теперь показываю анкеты парней."
 	}
+	b.confirm("Настройки сохранены")
 	return b.send(s.ExternalID, text, menuKeyboard())
 }

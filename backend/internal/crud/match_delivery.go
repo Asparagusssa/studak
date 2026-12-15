@@ -1,80 +1,64 @@
 package crud
 
 import (
+	"errors"
 	"gorm.io/gorm"
 	"studak/internal/models"
+	"time"
 )
 
-// DeliverPendingMatch keeps reciprocal likes only as a temporary delivery task.
-// Each recipient is committed separately, so retrying the second delivery does
-// not resend the first. No match remains after both messages are sent.
+// DeliverPendingMatch leases tasks in short transactions, sends outside the
+// transaction, then acknowledges each recipient independently.
 func DeliverPendingMatch(db *gorm.DB, a, b uint, send func(*models.User, *models.User) error) error {
-	for _, recipient := range []uint{a, b} {
-		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := requireDatingStarted(tx); err != nil {
-				return err
+	var actor models.User
+	if err := db.First(&actor, a).Error; err != nil {
+		return wrapNotFound(err)
+	}
+	for _, recipientID := range []uint{a, b} {
+		job, err := claimNotification(db, actor.Platform(), "kind = ? AND recipient_id = ? AND peer_id = ?", "match", recipientID, func() uint {
+			if recipientID == a {
+				return b
 			}
-			users, err := lockUserPair(tx, a, b)
-			if err != nil {
-				return err
-			}
-			if users[0].Banned || users[1].Banned {
-				return ErrBanned
-			}
-			if users[0].Platform() == "" || users[0].Platform() != users[1].Platform() {
-				return ErrNotFound
-			}
-			if !studentPoolPairAllowed(&users[0], &users[1]) {
-				// A queued contact must not outlive a change of pool/approval.
-				return tx.Where("is_mutual = ? AND ((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?))", true, a, b, b, a).Delete(&models.Like{}).Error
-			}
-			var pair []models.Like
-			if err := tx.Where("((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)) AND is_like = ? AND is_mutual = ?", a, b, b, a, true, true).Find(&pair).Error; err != nil {
-				return err
-			}
-			if len(pair) != 2 {
-				return nil
-			}
-			for i := range pair {
-				row := &pair[i]
-				if row.FromUserID != recipient || row.MatchNotified {
-					continue
-				}
-				me, peer := &users[0], &users[1]
-				if me.ID != recipient {
-					me, peer = peer, me
-				}
-				if err := send(me, peer); err != nil {
-					return err
-				}
-				if err := tx.Model(row).Update("match_notified", true).Error; err != nil {
-					return err
-				}
-				row.MatchNotified = true
-			}
-			if pair[0].MatchNotified && pair[1].MatchNotified {
-				return tx.Where("id IN ?", []uint{pair[0].ID, pair[1].ID}).Delete(&models.Like{}).Error
-			}
-			return nil
-		})
+			return a
+		}())
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
 		if err != nil {
+			return err
+		}
+		recipient, peer, err := NotificationUsers(db, job)
+		if errors.Is(err, ErrNotFound) {
+			if err := DiscardNotification(db, job); err != nil {
+				return err
+			}
+			continue
+		}
+		if err == nil {
+			err = send(recipient, peer)
+		}
+		if err != nil {
+			delay := time.Second
+			permanent := false
+			var policy interface {
+				RetryAfter() time.Duration
+				Permanent() bool
+			}
+			if errors.As(err, &policy) {
+				delay = max(delay, policy.RetryAfter())
+				permanent = policy.Permanent()
+			}
+			_ = RetryNotification(db, job, delay, permanent)
+			return err
+		}
+		if err := AckNotification(db, job); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
 func PendingMatches(db *gorm.DB, channel string) ([]models.Like, error) {
-	var viewer models.User
-	one := int64(1)
-	if channel == "telegram" {
-		viewer.TelegramID = &one
-	} else {
-		viewer.MaxID = &one
-	}
 	var rows []models.Like
-	err := samePlatformProfiles(db.Table("likes").Select("likes.*").Joins("JOIN users ON users.id = likes.from_user_id"), &viewer).
-		Where("likes.is_mutual = ? AND likes.match_notified = ? AND users.banned = ?", true, false, false).
-		Order("likes.updated_at, likes.id").Limit(20).Scan(&rows).Error
+	err := db.Table("likes").Select("likes.*").Joins("JOIN notifications ON notifications.recipient_id = likes.from_user_id AND notifications.peer_id = likes.to_user_id").Where("notifications.kind = ? AND notifications.channel = ? AND likes.is_mutual = ? AND likes.match_notified = ?", "match", channel, true, false).Order("likes.id").Scan(&rows).Error
 	return rows, err
 }

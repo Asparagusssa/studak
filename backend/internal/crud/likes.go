@@ -2,6 +2,7 @@ package crud
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -68,7 +69,7 @@ func setLike(db *gorm.DB, fromUserID, toUserID uint, isLike, once, inbox bool) (
 		if from.Platform() == "" || from.Platform() != to.Platform() {
 			return ErrNotFound
 		}
-		if !studentPoolPairAllowed(from, to) {
+		if !StudentPoolPairAllowed(from, to) {
 			if from.SearchPool == models.SearchPoolVerified && !from.IsStudentVerified() {
 				return ErrVerificationRequired
 			}
@@ -151,6 +152,13 @@ func setLike(db *gorm.DB, fromUserID, toUserID uint, isLike, once, inbox bool) (
 		result.IsMatch = mutual
 		result.NewLike = isLike && !previous.IsLike
 		result.NewMatch = mutual && !previous.IsMutual
+		if mutual {
+			return enqueueMutualNotifications(tx, fromUserID, toUserID, from.Platform())
+		}
+		if result.NewLike {
+			peer := fromUserID
+			return EnqueueNotification(tx, models.Notification{Key: fmt.Sprintf("like:%d", result.Like.ID), Kind: "like", Channel: from.Platform(), RecipientID: toUserID, PeerID: &peer, ReactionID: &result.Like.ID})
+		}
 		return nil
 	})
 	if err != nil {
@@ -172,15 +180,8 @@ func NextIncomingLike(db *gorm.DB, viewerID uint) (*models.User, error) {
 	if viewer.Paused {
 		return nil, ErrProfilePaused
 	}
-	answered := excludedReactions(db, viewerID)
 	var user models.User
-	err = eligibleProfiles(excludeBlocked(db, viewerID), viewer).Preload("MyUniversity").
-		Where("users.paused = ?", false).
-		Joins("JOIN likes AS incoming ON incoming.from_user_id = users.id").
-		Where("incoming.to_user_id = ? AND incoming.is_like = ?", viewerID, true).
-		Where("users.id NOT IN (?)", answered).
-		Order("incoming.created_at DESC, incoming.id DESC").
-		Take(&user).Error
+	err = incomingCandidates(db, viewer, true).Preload("MyUniversity").Order("incoming.created_at DESC, incoming.id DESC").Take(&user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrNoProfiles
 	}

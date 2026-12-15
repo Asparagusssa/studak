@@ -197,6 +197,34 @@ func TestGalleryKeepsRatingAndDoesNotResurrectReactionButtons(t *testing.T) {
 	}
 }
 
+func TestGalleryRespectsChangedVerificationPoolAndStaffRole(t *testing.T) {
+	t.Setenv("ADMIN_TELEGRAM_IDS", "")
+	q, api := newScreenQA(t)
+	q.register(1241, "Анна", "female")
+	q.register(1242, "Борис", "male")
+	peer := q.user(1242)
+	photos := []models.ProfilePhoto{{Token: "first"}, {Token: "second"}}
+	_, err := crud.UpdateUser(q.db, peer.ID, crud.UpdateUserInput{Photos: &photos})
+	q.must(err)
+	q.click(1241, "menu:feed")
+	mid, _ := q.pendingCard(1241)
+	if api.snapshot()[mid].photo != "first" {
+		t.Fatal("missing initial profile photo")
+	}
+	q.must(q.db.Model(&models.User{}).Where("id = ?", peer.ID).Updates(map[string]any{
+		"verified_at": q.db.NowFunc(), "verified_university_id": peer.MyUniversityID, "search_pool": models.SearchPoolVerified,
+	}).Error)
+	q.cardClick(api, 1241, mid, fmt.Sprintf("gallery:%d:1", peer.ID))
+	if api.snapshot()[mid].photo != "first" {
+		t.Fatal("stale gallery ignored the verified-only filter")
+	}
+	q.must(q.db.Create(&models.StaffGrant{Channel: "telegram", ExternalID: 1241, Role: crud.StaffModerator}).Error)
+	q.cardClick(api, 1241, mid, fmt.Sprintf("gallery:admin_%d:1", peer.ID))
+	if api.snapshot()[mid].photo != "first" {
+		t.Fatal("verification moderator received admin gallery access")
+	}
+}
+
 func TestTelegramAlbumOrderUsesMessageIDsNotWebhookArrival(t *testing.T) {
 	q := newTGQA(t)
 	q.registerUntilPhoto(1231, "Анна", "female")

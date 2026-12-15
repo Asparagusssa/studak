@@ -64,6 +64,7 @@ func TestPendingMutualityQueryAndDeliveryProgress(t *testing.T) {
 		t.Fatal("pending notifications crossed platforms")
 	}
 	messenger.fail = 0
+	must(db.Model(&models.Notification{}).Where("dead = ?", false).Update("available_at", db.NowFunc()).Error)
 	for _, pair := range pending {
 		must(bot.deliverPendingMatch(pair.FromUserID, pair.ToUserID))
 	}

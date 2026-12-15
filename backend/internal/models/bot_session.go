@@ -12,6 +12,9 @@ type BotSession struct {
 	PeerUserID        *uint  `json:"-"`
 	MessengerUsername string `gorm:"size:64;not null;default:''" json:"-"`
 
+	DraftPhoto        string `gorm:"type:text;not null;default:''" json:"-"`
+	PreviewToken      string `gorm:"size:32;not null;default:''" json:"-"`
+	ReferredByID      *uint  `gorm:"index" json:"-"`
 	DraftName         string `gorm:"size:100" json:"draft_name"`
 	DraftAge          int    `json:"draft_age"`
 	DraftGender       string `gorm:"size:16" json:"draft_gender"`
@@ -29,6 +32,26 @@ type BotSession struct {
 	VerificationUniversityID *uint  `json:"-"`
 	VerificationToken        string `gorm:"size:32;not null;default:''" json:"-"`
 
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	FeedPeerID     *uint  `json:"-"`
+	FeedInbox      bool   `gorm:"not null;default:false" json:"-"`
+	FeedMessage    string `gorm:"type:text;not null;default:''" json:"-"`
+	UndoReactionID *uint  `json:"-"`
+	UndoToken      string `gorm:"size:32;not null;default:''" json:"-"`
+	UndoInbox      bool   `gorm:"not null;default:false" json:"-"`
+	UndoMessage    string `gorm:"type:text;not null;default:''" json:"-"`
+	PendingContact string `gorm:"size:512;not null;default:''" json:"-"`
+	ContactToken   string `gorm:"size:32;not null;default:''" json:"-"`
+	ReportTargetID *uint  `json:"-"`
+	ReportToken    string `gorm:"size:32;not null;default:''" json:"-"`
+	ReportReason   string `gorm:"size:32;not null;default:''" json:"-"`
+	ReportDetails  string `gorm:"size:1000;not null;default:''" json:"-"`
+
+	SuggestedName  string         `gorm:"size:100;not null;default:''" json:"-"`
+	DraftInterests []string       `gorm:"serializer:json;type:text;not null;default:'[]'" json:"-"`
+	DraftGoal      string         `gorm:"size:24;not null;default:''" json:"-"`
+	DraftPhotos    []ProfilePhoto `gorm:"serializer:json;type:text;not null;default:'[]'" json:"-"`
+	PhotoIndex     int            `gorm:"not null;default:0" json:"-"`
+	FunnelMask     int64          `gorm:"not null;default:0" json:"-"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
 }

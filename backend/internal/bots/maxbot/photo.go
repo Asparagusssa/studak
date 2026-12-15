@@ -2,15 +2,19 @@ package maxbot
 
 import (
 	"errors"
-	"strings"
+	"fmt"
 
-	"studak/internal/crud"
 	"studak/internal/logx"
 	"studak/internal/models"
 )
 
 func (b *Bot) beginPhoto(s *models.BotSession, step string) error {
 	s.Step = step
+	if step == stepEditPhoto {
+		s.DraftPhotos = []models.ProfilePhoto{}
+		s.DraftPhoto = ""
+		s.PhotoIndex = 0
+	}
 	if err := b.saveSession(s); err != nil {
 		return err
 	}
@@ -19,45 +23,54 @@ func (b *Bot) beginPhoto(s *models.BotSession, step string) error {
 
 func (b *Bot) askPhoto(s *models.BotSession, intro string) error {
 	if s.Step == stepEditPhoto {
-		return b.send(s.ExternalID, withIntro(intro, "Пришли одно новое фото для анкеты. Другие участники смогут его увидеть в боте. Фото можно заменить, но нельзя удалить."), [][]Button{
-			{CallbackButton("Назад к анкете", "menu:profile")},
-		})
+		photos := draftPhotos(s)
+		rows := [][]Button{}
+		var photo map[string]string
+		text := "Пришли новый набор от 1 до 5 фотографий — по одной или альбомом. Затем нажми «Готово».\nПервое фото в наборе станет основным. Все текущие фото будут заменены вместе, после подтверждения."
+		if len(photos) > 0 {
+			rows = append(rows, []Button{CallbackButton(fmt.Sprintf("Готово · заменить на %d фото", len(photos)), "photos:done")})
+			rows = append(rows, []Button{CallbackButton("Загрузить набор заново", "photos:restart")})
+			rows = addGallery(rows, "draft", 0, len(photos))
+			photo = photoMap(photos[0])
+			text = fmt.Sprintf("Новый набор: %d/5 фото. Можно прислать ещё или нажать «Готово».\nПервое фото станет основным. Текущий набор пока не изменён.", len(photos))
+		}
+		rows = append(rows, []Button{CallbackButton("Отмена · оставить текущие фото", "photos:cancel")})
+		return b.sendScreen(s.ExternalID, withIntro(intro, text), rows, photo)
 	}
-	step := 8
 	if b.channel() == channelMax {
 		if _, valid := models.NormalizeMaxContact(s.DraftContact); !valid {
 			return b.beginRegistrationContact(s, intro)
 		}
-		step = 9
 	}
-	return b.send(s.ExternalID, withIntro(intro, b.onboardingPrompt(step, "Добавь фото для анкеты. Пришли одно изображение через галерею — его увидят другие участники в боте. Фото обязательно для публикации.")), nil)
-}
-
-func (b *Bot) updatePhoto(s *models.BotSession, token string) error {
-	if strings.TrimSpace(token) == "" {
-		return b.askPhoto(s, "Фото обязательно: его можно заменить, но нельзя удалить.")
+	photos := draftPhotos(s)
+	rows := [][]Button{}
+	text := "Добавь от 1 до 5 фотографий. Первое фото обязательно для публикации. Можно присылать по одному или альбомом, затем нажать «Готово»."
+	var photo map[string]string
+	if len(photos) > 0 {
+		rows = append(rows, []Button{CallbackButton("Готово · "+fmt.Sprint(len(photos))+" фото", "photos:done")})
+		rows = append(rows, []Button{CallbackButton("Загрузить набор заново", "photos:restart")})
+		rows = addGallery(rows, "draft", 0, len(photos))
+		photo = photoMap(photos[0])
+		text = fmt.Sprintf("Добавлено фото: %d/5. Пришли ещё или нажми «Готово». Первое фото будет основным.", len(photos))
 	}
-	user, err := b.appUser(s)
-	if err != nil {
-		return err
+	rows = wizardButtons(stepPhoto, rows)
+	step := 10
+	if b.channel() == channelMax {
+		step = 11
 	}
-	user, err = crud.UpdateUser(b.DB, user.ID, b.photoUpdate(&token))
-	if err != nil {
-		return err
-	}
-	s.Step = stepMenu
-	if err := b.saveSession(s); err != nil {
-		return err
-	}
-	return b.sendOwn(s, user, "Фото обновлено ✨")
+	return b.sendScreen(s.ExternalID, withIntro(intro, b.onboardingPrompt(step, text)), rows, photo)
 }
 
 func (b *Bot) sendOwn(s *models.BotSession, user *models.User, intro string) error {
+	s.PhotoIndex = 0
+	if err := b.DB.Model(s).Update("photo_index", 0).Error; err != nil {
+		return err
+	}
 	if user.Paused {
 		intro += "\nАнкета на паузе"
 	}
 	rows := [][]Button{
-		{CallbackButton("📷 Фото", "photo:edit"), CallbackButton("Изменить анкету", "menu:reset")},
+		{CallbackButton("📷 Фото", "photo:edit"), CallbackButton("Изменить анкету", "edit:home")},
 	}
 	if b.channel() == channelMax {
 		rows = append(rows, []Button{CallbackButton("Контакт для связи", "contact:edit")})
@@ -70,21 +83,41 @@ func (b *Bot) sendOwn(s *models.BotSession, user *models.User, intro string) err
 		intro += "\nUsername Telegram не указан: после мэтча будет доступна ссылка на профиль."
 	}
 	rows = append(rows, []Button{verificationEntry(user)}, []Button{CallbackButton("В меню", "menu:home")})
-	return b.sendProfile(s.ExternalID, user, intro, rows)
+	return b.sendProfileScreen(s.ExternalID, user, intro, rows)
+}
+
+func (b *Bot) sendProfileScreen(recipient int64, user *models.User, intro string, keyboard [][]Button) error {
+	text := withIntro(intro, formatProfile(user))
+	key := "draft"
+	if user.ID != 0 {
+		key = fmt.Sprint(user.ID)
+		if viewer, err := b.lookupUser(recipient); err == nil && viewer.ID == user.ID {
+			key = "own"
+		} else if b.isAdmin(recipient) {
+			key = "admin_" + fmt.Sprint(user.ID)
+		}
+	}
+	keyboard = addGallery(keyboard, key, 0, len(user.ProfilePhotos()))
+	err := b.sendScreen(recipient, text, keyboard, b.photoPayload(user))
+	var failure PhotoError
+	if errors.As(err, &failure) && failure.PhotoUnavailable() {
+		return b.sendScreen(recipient, text+"\n\nФото пока недоступно.", keyboard, nil)
+	}
+	return err
 }
 
 func (b *Bot) sendProfile(recipient int64, user *models.User, intro string, keyboard [][]Button) error {
 	text := withIntro(intro, formatProfile(user))
 	photo := b.photoPayload(user)
 	if len(photo) == 0 {
-		return b.send(recipient, text, keyboard)
+		return b.sendHistory(recipient, text, keyboard)
 	}
 
 	if err := b.transport().SendPhotoContext(b.context(), recipient, text, keyboard, photo); err != nil {
 		logx.Error("MAX profile photo send failed", err)
 		var failure PhotoError
 		if errors.As(err, &failure) && failure.PhotoUnavailable() {
-			return b.send(recipient, text+"\n\nФото пока недоступно.", keyboard)
+			return b.sendHistory(recipient, text+"\n\nФото пока недоступно.", keyboard)
 		}
 		return err
 	}

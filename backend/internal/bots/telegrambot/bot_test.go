@@ -53,7 +53,7 @@ func testDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = db.AutoMigrate(&models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.BotSession{}, &models.MaxRelay{}, &models.MaxWebhookEvent{}, &models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{}, &models.UserBlock{})
+	err = db.AutoMigrate(&models.RegistrationCounter{}, &models.Report{}, &models.BotScreen{}, &models.Notification{}, &models.Referral{}, &models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.BotSession{}, &models.MaxRelay{}, &models.MaxWebhookEvent{}, &models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{}, &models.UserBlock{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestTelegramFlowAndPlatformIsolation(t *testing.T) {
 		maxSent = append(maxSent, r.URL.Path+" "+string(raw))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"success":true}`)
+		_, _ = io.WriteString(w, `{"success":true,"message":{"body":{"mid":"fake-menu"}}}`)
 	}))
 	t.Cleanup(maxAPI.Close)
 
@@ -148,11 +148,17 @@ func TestTelegramFlowAndPlatformIsolation(t *testing.T) {
 	must(db.Where("short_name = ?", "МГУ").First(&university).Error)
 	callback(fmt.Sprintf("uni:%d", university.ID))
 	callback("mode:all")
+	callback("interest:skip")
+	callback("goal:skip")
 	message("Люблю кино и прогулки")
 	post(map[string]any{"message": map[string]any{
 		"message_id": seq + 1, "from": map[string]any{"id": 101, "username": "anya_test"}, "chat": map[string]any{"id": 101, "type": "private"},
 		"photo": []map[string]any{{"file_id": "small-file", "width": 80, "height": 100}, {"file_id": "big-file", "width": 800, "height": 1000}},
 	}})
+	callback("photos:done")
+	var preview models.BotSession
+	must(db.Where("channel = ? AND external_id = ?", "telegram", 101).First(&preview).Error)
+	callback("publish:" + preview.PreviewToken)
 	user, err := crud.GetUserByTelegramID(db, 101)
 	must(err)
 	if user.ID == maxUser.ID || user.MaxID != nil || user.TelegramPhotoID != "big-file" || user.MaxPhotoToken != "" || user.SearchGender != "male" {
@@ -162,7 +168,7 @@ func TestTelegramFlowAndPlatformIsolation(t *testing.T) {
 	mu.Lock()
 	joined := strings.Join(tgSent, "\n")
 	mu.Unlock()
-	if !strings.Contains(joined, "/sendPhoto") || !strings.Contains(joined, `"photo":"big-file"`) || !strings.Contains(joined, "privacy:home") {
+	if !strings.Contains(joined, "/editMessageMedia") || !strings.Contains(joined, `"media":"big-file"`) || !strings.Contains(joined, "privacy:home") {
 		t.Fatalf("Telegram photo/menu missing: %s", joined)
 	}
 	// Plain responses and callback payloads come from the same engine.

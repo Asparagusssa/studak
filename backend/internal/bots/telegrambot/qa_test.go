@@ -39,7 +39,10 @@ func newTGQA(t *testing.T) *tgQA {
 			ChatID  int64  `json:"chat_id"`
 			Text    string `json:"text"`
 			Caption string `json:"caption"`
-			Markup  struct {
+			Media   struct {
+				Caption string `json:"caption"`
+			} `json:"media"`
+			Markup struct {
 				Buttons [][]button `json:"inline_keyboard"`
 			} `json:"reply_markup"`
 		}
@@ -49,6 +52,9 @@ func newTGQA(t *testing.T) *tgQA {
 		text := body.Text
 		if text == "" {
 			text = body.Caption
+		}
+		if text == "" {
+			text = body.Media.Caption
 		}
 		q.mu.Lock()
 		q.sent = append(q.sent, tgDelivery{Method: r.URL.Path, Recipient: body.ChatID, Text: text, Buttons: body.Markup.Buttons})
@@ -112,7 +118,7 @@ func (q *tgQA) last(id int64) tgDelivery {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for i := len(q.sent) - 1; i >= 0; i-- {
-		if q.sent[i].Recipient == id {
+		if q.sent[i].Recipient == id && !strings.HasSuffix(q.sent[i].Method, "/deleteMessage") {
 			return q.sent[i]
 		}
 	}
@@ -146,6 +152,8 @@ func (q *tgQA) registerUntilPhoto(id int64, name, gender string) {
 	q.must(q.db.Where("short_name = ?", "МГУ").First(&uni).Error)
 	q.click(id, fmt.Sprintf("uni:%d", uni.ID))
 	q.click(id, "mode:all")
+	q.click(id, "interest:skip")
+	q.click(id, "goal:skip")
 	q.click(id, "bio_skip:")
 }
 
@@ -153,6 +161,7 @@ func (q *tgQA) register(id int64, name, gender string) {
 	q.t.Helper()
 	q.registerUntilPhoto(id, name, gender)
 	q.message(id, "", map[string]any{"photo": []map[string]any{{"file_id": "registration-photo", "width": 800, "height": 900}}})
+	q.publish(id)
 }
 
 func TestTelegramMenuCommandFromAnyStep(t *testing.T) {
@@ -183,7 +192,7 @@ func TestTelegramRegistrationRequiresPhoto(t *testing.T) {
 		t.Fatalf("incorrect welcome brand: %s", text)
 	}
 	q.registerUntilPhoto(91, "Анна", "female")
-	if len(q.last(91).Buttons) != 0 || !strings.Contains(q.last(91).Text, "Фото обязательно") {
+	if !strings.Contains(q.last(91).Text, "Первое фото обязательно") {
 		t.Fatal("photo prompt still permits skipping")
 	}
 	q.click(91, "photo:skip")
@@ -192,6 +201,7 @@ func TestTelegramRegistrationRequiresPhoto(t *testing.T) {
 		t.Fatal("skipping published a profile without a photo")
 	}
 	q.message(91, "", map[string]any{"photo": []map[string]any{{"file_id": "required-photo", "width": 800, "height": 900}}})
+	q.publish(91)
 	if q.user(91).TelegramPhotoID != "required-photo" || q.state(91).Step != "menu" {
 		t.Fatal("registration did not finish after sending a photo")
 	}
@@ -413,12 +423,14 @@ func TestTelegramAlbumsReplacementAndRequiredPhoto(t *testing.T) {
 		t.Fatal("album should not save its first photo")
 	}
 	q.message(61, "", map[string]any{"photo": photos})
+	q.click(61, "photos:done")
 	if q.user(61).TelegramPhotoID != "photo-one" {
 		t.Fatal("one photo was not saved")
 	}
 	q.click(61, "photo:edit")
 	q.message(61, "", map[string]any{"photo": []map[string]any{{"file_id": "photo-two", "width": 1200, "height": 900}}})
-	if q.user(61).TelegramPhotoID != "photo-two" || !strings.HasSuffix(q.last(61).Method, "/sendPhoto") {
+	q.click(61, "photos:done")
+	if q.user(61).TelegramPhotoID != "photo-two" || !strings.HasSuffix(q.last(61).Method, "/editMessageMedia") {
 		t.Fatal("photo replacement was not rendered")
 	}
 	q.click(61, "photo:edit")
@@ -500,7 +512,7 @@ func TestTelegramPhotoFallbackAndMenu(t *testing.T) {
 	calls := 0
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if strings.HasSuffix(r.URL.Path, "/sendPhoto") {
+		if strings.HasSuffix(r.URL.Path, "/sendPhoto") || strings.HasSuffix(r.URL.Path, "/editMessageMedia") {
 			w.WriteHeader(400)
 			_, _ = io.WriteString(w, `{"ok":false,"error_code":400}`)
 			return
@@ -513,8 +525,24 @@ func TestTelegramPhotoFallbackAndMenu(t *testing.T) {
 	_, err := crud.UpdateUser(q.db, q.user(91).ID, crud.UpdateUserInput{TelegramPhotoID: &token})
 	q.must(err)
 	q.click(91, "menu:profile")
-	// callback acknowledgement, failed photo, successful text fallback.
+	// Acknowledge, reject changing text to photo, edit the text fallback.
 	if calls != 3 {
 		t.Fatalf("photo fallback made %d API calls", calls)
 	}
+}
+
+func (q *tgQA) publish(id int64) {
+	q.t.Helper()
+	s := q.state(id)
+	if s.Step == "photo" && s.DraftPhoto != "" {
+		q.click(id, "photos:done")
+		s = q.state(id)
+	}
+	if s.Step != "preview" || s.PreviewToken == "" {
+		q.t.Fatalf("missing registration preview: %+v", s)
+	}
+	if _, err := crud.GetUserByTelegramID(q.db, id); err != crud.ErrNotFound {
+		q.t.Fatal("photo published without confirmation")
+	}
+	q.click(id, "publish:"+s.PreviewToken)
 }

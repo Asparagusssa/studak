@@ -71,7 +71,7 @@ func TestIncomingLikesAndDirectContacts(t *testing.T) {
 			mu.Unlock()
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = w.Write([]byte(`{"success":true,"message":{"body":{"mid":"fake-menu"}}}`))
 	}))
 	t.Cleanup(api.Close)
 	bot := New(db, "fake-token", "fake-secret")
@@ -120,7 +120,7 @@ func TestIncomingLikesAndDirectContacts(t *testing.T) {
 
 	click(101, "like", boris.ID)
 	click(101, "like", boris.ID)
-	if countText("202", "У тебя новый лайк") != 1 || !hasButton("202", "menu:incoming") {
+	if countText("202", "У тебя 1 лайк") != 1 || !hasButton("202", "menu:incoming") {
 		t.Fatal("the recipient should receive one incoming-like notification")
 	}
 	if _, err := crud.ReactOnce(db, other.ID, boris.ID, false, false); err != nil {

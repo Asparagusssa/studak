@@ -97,7 +97,7 @@ func NotificationUsers(db *gorm.DB, job *models.Notification) (*models.User, *mo
 	if err := db.First(&peer, *job.PeerID).Error; err != nil {
 		return nil, nil, wrapNotFound(err)
 	}
-	if peer.Banned || peer.Platform() != recipient.Platform() {
+	if peer.Banned || peer.Platform() != recipient.Platform() || !StudentPoolPairAllowed(&recipient, &peer) {
 		return nil, nil, ErrNotFound
 	}
 	blocked, err := IsPairBlocked(db, recipient.ID, peer.ID)

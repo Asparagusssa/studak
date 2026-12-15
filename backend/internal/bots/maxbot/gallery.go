@@ -162,7 +162,7 @@ func (b *Bot) gallery(s *models.BotSession, arg string) error {
 		if err != nil {
 			return err
 		}
-		if peer.Platform() != b.channel() || peer.Banned {
+		if peer.Platform() != b.channel() || peer.Banned || !crud.StudentPoolPairAllowed(me, peer) {
 			b.confirm("Фотографии недоступны")
 			return nil
 		}

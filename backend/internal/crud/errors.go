@@ -6,6 +6,7 @@ import (
 )
 
 var (
+	ErrCardProcessed        = errors.New("card is already processed")
 	ErrBanned               = errors.New("account is banned")
 	ErrNotLaunched          = errors.New("dating has not launched")
 	ErrNotFound             = errors.New("not found")

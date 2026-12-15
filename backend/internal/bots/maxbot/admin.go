@@ -16,7 +16,10 @@ import (
 func configuredAdmin(channel string, id int64) bool {
 	return crud.ConfiguredOwner(channel, id)
 }
-func (b *Bot) isAdmin(id int64) bool { return b.hasStaffAccess(id) }
+func (b *Bot) isAdmin(id int64) bool {
+	role, err := crud.StaffRole(b.DB, b.channel(), id)
+	return err == nil && crud.StaffCan(role, crud.StaffAdmin)
+}
 func protectedAdmin(u *models.User) bool {
 	return (u.TelegramID != nil && configuredAdmin("telegram", *u.TelegramID)) || (u.MaxID != nil && configuredAdmin("max", *u.MaxID))
 }
@@ -46,7 +49,7 @@ func (b *Bot) datingBlocked(id int64) (bool, error) {
 }
 
 func (b *Bot) adminHome(id int64, intro string) error {
-	if !b.isAdmin(id) {
+	if !b.hasStaffAccess(id) {
 		return b.send(id, "Нет доступа к админке. Твой ID можно узнать командой /id.", nil)
 	}
 	role, err := crud.StaffRole(b.DB, b.channel(), id)
@@ -73,11 +76,17 @@ func (b *Bot) adminHome(id int64, intro string) error {
 		status = "Знакомства запущены в Telegram и MAX."
 	}
 	text := fmt.Sprintf("Админка\n%s\n\nВсего зарегистрировано: %d\nTelegram: %d\nMAX: %d\nДругие: %d\nЗаблокировано: %d", status, stats.Total, stats.Telegram, stats.Max, stats.Web, stats.Banned)
+	reportCount, err := crud.OpenReportCount(b.DB, b.channel())
+	if err != nil {
+		return err
+	}
 	rows := [][]Button{{CallbackButton("Все пользователи", "admin:users:0")}, {CallbackButton("Сбросить пропуски у всех", "admin:reset:0")}}
 	rows = append(rows, []Button{CallbackButton(fmt.Sprintf("Проверка учёбы · %d", pending), "admin:vhome")})
 	if role == crud.StaffOwner {
 		rows = append(rows, []Button{CallbackButton("Команда", "admin:staff"), CallbackButton("Журнал ролей", "admin:stafflog:0")})
 	}
+	rows = append(rows, []Button{CallbackButton("Статистика регистрации", "admin:funnel")})
+	rows = append(rows, []Button{CallbackButton(fmt.Sprintf("Жалобы · %d", reportCount), "admin:reports:0")})
 	if !started {
 		rows = append(rows, []Button{CallbackButton("Запустить знакомства", "admin:launch:0")})
 	}
@@ -146,7 +155,7 @@ func (b *Bot) adminUser(id int64, target uint, intro string) error {
 
 func (b *Bot) onAdmin(s *models.BotSession, raw string) error {
 	// Every callback is authorized independently, including confirmations and old buttons.
-	if !b.isAdmin(s.ExternalID) {
+	if !b.hasStaffAccess(s.ExternalID) {
 		return b.send(s.ExternalID, "Нет доступа к админке.", nil)
 	}
 	action, arg, _ := strings.Cut(raw, ":")
@@ -167,6 +176,26 @@ func (b *Bot) onAdmin(s *models.BotSession, raw string) error {
 		return b.send(s.ExternalID, "Это действие доступно администратору или владельцу.", nil)
 	}
 	switch action {
+	case "funnel":
+		return b.adminFunnel(s.ExternalID)
+	case "reports":
+		offset, err := strconv.Atoi(arg)
+		if err != nil || offset < 0 || offset > 1000000 {
+			offset = 0
+		}
+		return b.adminReports(s, offset)
+	case "report":
+		return b.adminReport(s, arg)
+	case "report_close":
+		id, ok := userIDArg(arg)
+		if !ok {
+			return b.adminReports(s, 0)
+		}
+		if err := crud.CloseReport(b.DB, b.channel(), id); err != nil && !errors.Is(err, crud.ErrNotFound) {
+			return err
+		}
+		b.confirm("Жалоба закрыта")
+		return b.adminReports(s, 0)
 	case "home":
 		if err := b.clearAdminPending(s); err != nil {
 			return err
@@ -221,7 +250,7 @@ func (b *Bot) onAdmin(s *models.BotSession, raw string) error {
 		if err := b.DB.Model(s).Updates(map[string]any{"admin_token": token, "admin_action": action, "admin_target": target}).Error; err != nil {
 			return err
 		}
-		text := "Запустить знакомства сразу в Telegram и MAX? Регистрация останется открытой."
+		text := "Запустить знакомства сразу в Telegram и MAX? Зарегистрированные участники получат уведомление в своём мессенджере. Регистрация останется открытой."
 		switch action {
 		case "ban":
 			text = fmt.Sprintf("Заблокировать пользователя #%d? Он не сможет пользоваться ботом, а его анкета исчезнет из выдачи. Анкета сохранится.", target)
@@ -253,7 +282,7 @@ func (b *Bot) confirmAdmin(s *models.BotSession, token string) error {
 	var action string
 	var reviewed *models.StudentVerificationRequest
 	var roleAudit *models.StaffAudit
-	err := b.DB.Transaction(func(tx *gorm.DB) error {
+	err := crud.UserCountTransaction(b.DB, func(tx *gorm.DB) error {
 		// Serialize staff decisions before touching user or session rows.
 		if err := crud.RequireStaffCapability(tx, b.channel(), s.ExternalID, crud.StaffModerate); err != nil {
 			return err
@@ -351,7 +380,7 @@ func (b *Bot) confirmAdmin(s *models.BotSession, token string) error {
 		text = fmt.Sprintf("Удалено пропусков: %d. Лайки и блокировки сохранены.", changed)
 	}
 	if action == "launch" {
-		text = "Знакомства запущены в Telegram и MAX 🎓"
+		text = "Знакомства запущены в Telegram и MAX 🎓\nУведомления отправляются зарегистрированным участникам."
 	}
 	return b.adminHome(s.ExternalID, text)
 }

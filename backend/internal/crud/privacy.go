@@ -50,6 +50,9 @@ func BlockUser(db *gorm.DB, actor, peer uint) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.UserBlock{BlockerID: actor, BlockedID: peer}).Error; err != nil {
 			return err
 		}
+		if err := deletePairNotifications(tx, actor, peer); err != nil {
+			return err
+		}
 		return tx.Where("(from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)", actor, peer, peer, actor).
 			Delete(&models.Like{}).Error
 	})
@@ -91,7 +94,7 @@ func DeleteMessengerProfile(db *gorm.DB, userID uint, externalID int64, channel,
 	} else if channel != "max" {
 		return ErrInvalidInput
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	return UserCountTransaction(db, func(tx *gorm.DB) error {
 		var user models.User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND "+column+" = ?", userID, externalID).First(&user).Error; err != nil {
@@ -119,6 +122,11 @@ func DeleteMessengerProfile(db *gorm.DB, userID uint, externalID int64, channel,
 		if err := tx.Where("user_id = ?", userID).Delete(&models.StudentVerificationRequest{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&user).Error
+		before := userCountContribution(&user)
+		if err := tx.Delete(&user).Error; err != nil {
+			return err
+		}
+		recordUserCountChange(tx, before, userCountState{})
+		return nil
 	})
 }

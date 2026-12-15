@@ -79,7 +79,7 @@ func TestMaxDatingFlow(t *testing.T) {
 		sent = append(sent, r.URL.Path+"?"+r.URL.RawQuery+" "+string(raw))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = w.Write([]byte(`{"success":true,"message":{"body":{"mid":"fake-menu"}}}`))
 	}))
 	t.Cleanup(api.Close)
 
@@ -120,8 +120,11 @@ func TestMaxDatingFlow(t *testing.T) {
 		UpdateType: "message_callback",
 		Callback:   &Callback{CallbackID: "cb3", Payload: "mode:all", User: User{UserID: 1001}},
 	}))
+	must(bot.onCallback(1001, "interest:skip"))
+	must(bot.onCallback(1001, "goal:skip"))
 	must(bot.HandleUpdate(textUpdate(1001, "ищу одногруппников")))
 	must(bot.HandleUpdate(textUpdate(1001, "https://t.me/anna_test")))
+	confirmTestContact(t, bot, 1001)
 	must(bot.HandleBody([]byte(`{"update_type":"message_created","message":{
 		"sender":{"user_id":1001},"recipient":{"chat_type":"dialog"},"body":{"attachments":[
 			{"type":"image","payload":{"token":"first-image"}},
@@ -131,6 +134,7 @@ func TestMaxDatingFlow(t *testing.T) {
 		t.Fatalf("sending two photos must keep the draft open; got %v", err)
 	}
 	must(bot.HandleBody(photoUpdate(1001, "anna-photo")))
+	publishTestProfile(t, bot, 1001)
 	must(bot.onCallback(1001, "menu:profile"))
 
 	anna, err := crud.GetUserByMaxID(db, 1001)
@@ -138,7 +142,7 @@ func TestMaxDatingFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if anna.Name != "Анна" || anna.Age != 20 || anna.Gender != "female" || anna.MyUniversityID == nil ||
-		anna.Bio != "ищу одногруппников" || anna.MaxPhotoToken != "anna-photo" || anna.PhotoURL != "" ||
+		anna.Bio != "ищу одногруппников" || anna.MaxPhotoToken != "first-image" || len(anna.ProfilePhotos()) != 3 || anna.PhotoURL != "" ||
 		anna.SearchGender != models.SearchGenderMale {
 		t.Fatalf("saved profile: %+v", anna)
 	}
@@ -221,6 +225,7 @@ func TestMaxDatingFlow(t *testing.T) {
 
 	must(bot.onCallback(1001, "photo:edit"))
 	must(bot.HandleBody(photoUpdate(1001, "new-photo")))
+	must(bot.onCallback(1001, "photos:done"))
 	anna, err = crud.GetUserByMaxID(db, 1001)
 	if err != nil || anna.MaxPhotoToken != "new-photo" || anna.Name != changedName {
 		t.Fatalf("photo replacement did not preserve the rest of the profile: %+v, %v", anna, err)
@@ -244,7 +249,7 @@ func TestMaxDatingFlow(t *testing.T) {
 	if !strings.Contains(blob, "/answers?callback_id=cb1") {
 		t.Fatalf("expected callback answer, got %s", blob)
 	}
-	for _, token := range []string{"anna-photo", "boris-photo", "new-photo"} {
+	for _, token := range []string{"first-image", "boris-photo", "new-photo"} {
 		if !strings.Contains(blob, `"payload":{"token":"`+token+`"},"type":"image"},{"payload":{"buttons":`) {
 			t.Fatalf("photo %s must be sent with the card's buttons", token)
 		}
@@ -262,7 +267,7 @@ func TestPhotoStepCannotBeSkipped(t *testing.T) {
 	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = w.Write([]byte(`{"success":true,"message":{"body":{"mid":"fake-menu"}}}`))
 	}))
 	t.Cleanup(api.Close)
 	bot := New(db, "test-token", "secret")
@@ -300,6 +305,7 @@ func TestPhotoStepCannotBeSkipped(t *testing.T) {
 	if err := bot.HandleBody(photoUpdate(1002, "lena-photo")); err != nil {
 		t.Fatal(err)
 	}
+	publishTestProfile(t, bot, 1002)
 	user, err := crud.GetUserByMaxID(db, 1002)
 	if err != nil || user.MaxPhotoToken != "lena-photo" || user.Name != "Лена" {
 		t.Fatalf("profile with required photo was not created: %+v, %v", user, err)
@@ -320,7 +326,7 @@ func TestWebhookSecretAndHTTP200(t *testing.T) {
 	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = w.Write([]byte(`{"success":true,"message":{"body":{"mid":"fake-menu"}}}`))
 	}))
 	t.Cleanup(api.Close)
 
@@ -361,7 +367,7 @@ func TestIgnoresGroupChats(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits++
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = w.Write([]byte(`{"success":true,"message":{"body":{"mid":"fake-menu"}}}`))
 	}))
 	t.Cleanup(api.Close)
 	bot := New(db, "tok", "")
@@ -426,7 +432,7 @@ func testDB(path string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := db.AutoMigrate(&models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.BotSession{}, &models.MaxRelay{}, &models.UserBlock{}, &models.MaxWebhookEvent{}, &models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{}); err != nil {
+	if err := db.AutoMigrate(&models.RegistrationCounter{}, &models.Report{}, &models.BotScreen{}, &models.Notification{}, &models.Referral{}, &models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.BotSession{}, &models.MaxRelay{}, &models.UserBlock{}, &models.MaxWebhookEvent{}, &models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{}); err != nil {
 		return nil, err
 	}
 	if err := db.Create(&models.StaffPolicyLock{ID: 1}).Error; err != nil {
@@ -436,4 +442,30 @@ func testDB(path string) (*gorm.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+func publishTestProfile(t *testing.T, bot *Bot, id int64) {
+	t.Helper()
+	s, err := bot.session(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Step == stepPhoto && s.DraftPhoto != "" {
+		if err := bot.onCallback(id, "photos:done"); err != nil {
+			t.Fatal(err)
+		}
+		s, err = bot.session(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.Step != stepPreview || s.PreviewToken == "" {
+		t.Fatalf("missing preview: %+v", s)
+	}
+	if _, err := bot.lookupUser(id); err != crud.ErrNotFound {
+		t.Fatal("published before confirmation")
+	}
+	if err := bot.onCallback(id, "publish:"+s.PreviewToken); err != nil {
+		t.Fatal(err)
+	}
 }

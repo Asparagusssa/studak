@@ -26,28 +26,43 @@ func requireDatingStarted(db *gorm.DB) error {
 }
 
 func StartDating(db *gorm.DB) error {
-	result := db.Model(&models.ServiceState{}).Where("id = ?", 1).Update("started", true)
-	if result.Error == nil && result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return result.Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&models.ServiceState{}).Where("id = ? AND started = ?", 1, false).Update("started", true)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			var state models.ServiceState
+			return wrapNotFound(tx.First(&state, 1).Error)
+		}
+		return tx.Exec(`INSERT INTO notifications(key,channel,kind,recipient_id,available_at,created_at,updated_at)
+   SELECT 'launch:' || CAST(id AS TEXT), CASE WHEN telegram_id IS NOT NULL THEN 'telegram' ELSE 'max' END,
+   'launch',id,?,?,? FROM users WHERE banned = ? AND
+   ((telegram_id IS NOT NULL AND max_id IS NULL) OR (max_id IS NOT NULL AND telegram_id IS NULL))
+   ON CONFLICT(key) DO NOTHING`, tx.NowFunc(), tx.NowFunc(), tx.NowFunc(), false).Error
+	})
 }
 
 // SetUserBanned serializes moderation against reactions and notifications.
 func SetUserBanned(db *gorm.DB, id uint, banned bool) error {
-	return db.Transaction(func(tx *gorm.DB) error {
+	return UserCountTransaction(db, func(tx *gorm.DB) error {
 		var user models.User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, id).Error; err != nil {
 			return wrapNotFound(err)
 		}
+		before := userCountContribution(&user)
 		if err := tx.Model(&user).Update("banned", banned).Error; err != nil {
 			return err
 		}
+		recordUserCountChange(tx, before, userCountContribution(&user))
 		if banned {
 			if err := tx.Model(&models.StudentVerificationRequest{}).Where("user_id = ? AND status = ?", id, models.VerificationPending).Updates(map[string]any{"status": models.VerificationCancelled, "proof_token": "", "reviewed_at": tx.NowFunc()}).Error; err != nil {
 				return err
 			}
 			if err := clearVerificationPreview(tx, id); err != nil {
+				return err
+			}
+			if err := tx.Where("recipient_id = ? OR peer_id = ?", id, id).Delete(&models.Notification{}).Error; err != nil {
 				return err
 			}
 			// Undelivered mutuality notifications must not disclose banned profiles.
@@ -77,6 +92,21 @@ func AdminUsers(db *gorm.DB, offset, limit int) ([]models.User, error) {
 type RegistrationStats struct{ Total, Telegram, Max, Web, Banned int64 }
 
 func RegisteredUsers(db *gorm.DB) (RegistrationStats, error) {
+	if cache := countCache(db); cache != nil && !inSQLTransaction(db) {
+		return cache.registered(false), nil
+	}
+	return queryRegisteredUsers(db)
+}
+
+// VisibleRegisteredUsers excludes administrative bans, but includes paused profiles.
+func VisibleRegisteredUsers(db *gorm.DB) (RegistrationStats, error) {
+	if cache := countCache(db); cache != nil && !inSQLTransaction(db) {
+		return cache.registered(true), nil
+	}
+	return queryRegisteredUsers(db.Where("banned = ?", false))
+}
+
+func queryRegisteredUsers(db *gorm.DB) (RegistrationStats, error) {
 	var stats RegistrationStats
 	err := db.Model(&models.User{}).Select(`COUNT(*) AS total,
  COALESCE(SUM(CASE WHEN telegram_id IS NOT NULL AND max_id IS NULL THEN 1 ELSE 0 END),0) AS telegram,
@@ -102,6 +132,9 @@ func UniversityRegistrations(db *gorm.DB, channel string, ids []uint) (map[uint]
 		viewer.MaxID = &one
 	default:
 		return nil, ErrInvalidInput
+	}
+	if cache := countCache(db); cache != nil && !inSQLTransaction(db) {
+		return cache.universities(channel, ids), nil
 	}
 	var rows []struct {
 		MyUniversityID uint

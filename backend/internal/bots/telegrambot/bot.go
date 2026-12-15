@@ -45,7 +45,10 @@ type Message struct {
 	Text         string `json:"text"`
 	Caption      string `json:"caption"`
 	MediaGroupID string `json:"media_group_id"`
-	Photo        []struct {
+	ReplyMarkup  struct {
+		Rows [][]button `json:"inline_keyboard"`
+	} `json:"reply_markup"`
+	Photo []struct {
 		FileID string `json:"file_id"`
 		Width  int    `json:"width"`
 		Height int    `json:"height"`
@@ -112,17 +115,18 @@ func normalize(u Update) (maxbot.Update, bool) {
 			return maxbot.Update{}, false
 		}
 		return maxbot.Update{UpdateType: "message_callback", Callback: &maxbot.Callback{CallbackID: cb.ID, User: actor(cb.From), Payload: cb.Data},
-			Message: &maxbot.Message{Recipient: maxbot.Recipient{ChatType: "dialog"}}}, true
+			Message: telegramCallbackMessage(cb.Message)}, true
 	}
 	m := u.Message
 	if m == nil || m.ID <= 0 || m.From == nil || m.From.IsBot || m.From.ID <= 0 || m.Chat.Type != "private" || m.Chat.ID != m.From.ID {
 		return maxbot.Update{}, false
 	}
-	body := maxbot.Body{Mid: fmt.Sprintf("tg:%d:%d", m.Chat.ID, m.ID), Text: m.Text}
+	body := maxbot.Body{MediaGroupID: m.MediaGroupID, Mid: fmt.Sprintf("tg:%d:%d", m.Chat.ID, m.ID), Text: m.Text}
 	if body.Text == "" {
 		body.Text = m.Caption
 	}
 	if strings.HasPrefix(body.Text, "/start ") {
+		body.StartPayload = strings.TrimSpace(strings.TrimPrefix(body.Text, "/start "))
 		body.Text = "/start"
 	}
 	if len(m.Photo) > 0 {
@@ -134,11 +138,7 @@ func normalize(u Update) (maxbot.Update, bool) {
 		}
 		raw, _ := json.Marshal(map[string]string{"token": best.FileID})
 		body.Attachments = append(body.Attachments, maxbot.Attachment{Type: "image", Payload: raw})
-		if m.MediaGroupID != "" {
-			// An album is several updates. Reject the album rather than publish
-			// its first item and treat the rest as unrelated user messages.
-			body.Attachments = append(body.Attachments, maxbot.Attachment{Type: "image", Payload: raw})
-		}
+
 	}
 	for _, attachment := range []json.RawMessage{m.Document, m.Video, m.Voice, m.Audio, m.Sticker, m.Animation, m.VideoNote, m.Contact, m.Location} {
 		if len(attachment) > 0 && string(attachment) != "null" {
@@ -147,4 +147,34 @@ func normalize(u Update) (maxbot.Update, bool) {
 	}
 	return maxbot.Update{UpdateType: "message_created", Message: &maxbot.Message{Sender: actor(*m.From),
 		Recipient: maxbot.Recipient{ChatType: "dialog"}, Body: body}}, true
+}
+
+func telegramCallbackMessage(message *Message) *maxbot.Message {
+	result := &maxbot.Message{Recipient: maxbot.Recipient{ChatID: message.Chat.ID, ChatType: "dialog"}}
+	if message.ID > 0 {
+		result.Body.Mid = fmt.Sprintf("tg:%d:%d", message.Chat.ID, message.ID)
+	}
+	result.Body.Text = message.Text
+	if len(message.Photo) > 0 {
+		result.Body.Text = message.Caption
+		raw, _ := json.Marshal(map[string]string{"token": message.Photo[len(message.Photo)-1].FileID})
+		result.Body.Attachments = []maxbot.Attachment{{Type: "image", Payload: raw}}
+	}
+	if len(message.ReplyMarkup.Rows) > 0 {
+		rows := [][]maxbot.Button{}
+		for _, row := range message.ReplyMarkup.Rows {
+			converted := []maxbot.Button{}
+			for _, b := range row {
+				kind := "callback"
+				if b.URL != "" {
+					kind = "link"
+				}
+				converted = append(converted, maxbot.Button{Type: kind, Text: b.Text, Payload: b.Data, URL: b.URL})
+			}
+			rows = append(rows, converted)
+		}
+		raw, _ := json.Marshal(map[string]any{"buttons": rows})
+		result.Body.Attachments = append(result.Body.Attachments, maxbot.Attachment{Type: "inline_keyboard", Payload: raw})
+	}
+	return result
 }

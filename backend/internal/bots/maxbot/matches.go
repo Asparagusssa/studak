@@ -1,6 +1,9 @@
 package maxbot
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -25,7 +28,7 @@ func (b *Bot) showIncoming(s *models.BotSession) error {
 		return err
 	}
 
-	from, err := crud.NextIncomingLike(b.DB, user.ID)
+	from, err := b.pendingCandidate(s, user.ID, true)
 	if errors.Is(err, crud.ErrContactRequired) {
 		return b.handleContact(s, "edit")
 	}
@@ -33,17 +36,14 @@ func (b *Bot) showIncoming(s *models.BotSession) error {
 		return b.pausedMenu(s.ExternalID)
 	}
 	if errors.Is(err, crud.ErrNoProfiles) {
-		return b.send(s.ExternalID, "Новых лайков пока нет. Здесь появятся анкеты тех, кому ты понравишься 💌", [][]Button{
+		return b.send(s.ExternalID, "Новых лайков пока нет. Здесь появятся анкеты тех, кому ты понравишься 💌", withUndo(s, [][]Button{
 			{CallbackButton("Смотреть анкеты", "menu:feed"), CallbackButton("В меню", "menu:home")},
-		})
+		}))
 	}
 	if err != nil {
 		return err
 	}
-	return b.sendProfile(s.ExternalID, from, "💌 Ты понравился этому человеку", [][]Button{
-		{CallbackButton("❤️", fmt.Sprintf("like_back:%d", from.ID)), CallbackButton("👎", fmt.Sprintf("skip_in:%d", from.ID))},
-		{blockButton(from.ID), CallbackButton("В меню", "menu:home")},
-	})
+	return b.sendAssessment(s, from, true)
 }
 
 func (b *Bot) react(s *models.BotSession, rawID string, like, inbox bool) error {
@@ -69,7 +69,23 @@ func (b *Bot) react(s *models.BotSession, rawID string, like, inbox bool) error 
 	if err := b.leaveWrite(s); err != nil {
 		return err
 	}
-	res, err := crud.ReactOnce(b.DB, me.ID, peerID, like, inbox)
+	receipt, data := "", ""
+	if b.callbackMessage != nil && b.callbackMessage.Body.Mid != "" {
+		sum := sha256.Sum256([]byte(b.channel() + ":card:" + b.callbackMessage.Body.Mid))
+		receipt = hex.EncodeToString(sum[:])
+		verdict := "👎 Пропущено"
+		if like {
+			verdict = "❤️ Нравится"
+		}
+		raw, _ := json.Marshal(buttonUpdate{Verdict: verdict, Message: *b.callbackMessage, Rows: append(GalleryRows(messageRows(b.callbackMessage)), []Button{blockButton(peerID), reportButton(peerID)}, []Button{CallbackButton("В меню", "menu:home")})})
+		data = string(raw)
+	}
+	res, err := b.recordReaction(s, me.ID, peerID, like, inbox, receipt, data)
+	if errors.Is(err, crud.ErrCardProcessed) {
+		b.confirm("Эта анкета уже оценена")
+		b.deliverKey("buttons:" + receipt)
+		return nil
+	}
 	if errors.Is(err, crud.ErrContactRequired) {
 		return b.handleContact(s, "edit")
 	}
@@ -81,6 +97,14 @@ func (b *Bot) react(s *models.BotSession, rawID string, like, inbox bool) error 
 	}
 	if err != nil {
 		return err
+	}
+	if like {
+		b.confirm("Лайк отправлен")
+	} else {
+		b.confirm("Анкета пропущена")
+	}
+	if receipt != "" {
+		b.deliverKey("buttons:" + receipt)
 	}
 	if !res.NewLike {
 		return next(s)
@@ -100,16 +124,12 @@ func (b *Bot) react(s *models.BotSession, rawID string, like, inbox bool) error 
 		return nil
 	}
 
-	if b.canNotify(peer) {
-		_ = b.notify(peer, "У тебя новый лайк 💌\nПосмотри анкету и реши, взаимно ли это.", [][]Button{
-			{CallbackButton("Посмотреть лайк", "menu:incoming")},
-		})
-	}
+	b.deliverKey(fmt.Sprintf("like:%d", res.Like.ID))
 	return next(s)
 }
 
 func (b *Bot) sendMatch(viewer int64, peer *models.User) error {
-	return b.send(viewer, withIntro("Симпатия взаимна! 💛", b.matchText(peer)), b.matchKeyboard(peer))
+	return b.sendHistory(viewer, withIntro("Симпатия взаимна! 💛", b.matchText(peer)), b.matchKeyboard(peer))
 }
 
 func (b *Bot) matchText(peer *models.User) string {
@@ -123,7 +143,7 @@ func (b *Bot) matchKeyboard(peer *models.User) [][]Button {
 	if _, label, link := b.contactDetails(peer); link != "" {
 		rows = append(rows, []Button{{Type: "link", Text: label, URL: link}})
 	}
-	return append(rows, []Button{blockButton(peer.ID), CallbackButton("В меню", "menu:home")})
+	return append(rows, []Button{CallbackButton("Смотреть дальше", "menu:feed")}, []Button{blockButton(peer.ID), reportButton(peer.ID)}, []Button{CallbackButton("В меню", "menu:home")})
 }
 
 // Old history buttons explain where to find contacts without recreating a match.

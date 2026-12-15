@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -82,6 +81,7 @@ func testStudentVerificationInterface(t *testing.T, channel string) {
 		}
 	}
 	must(db.AutoMigrate(
+		&models.RegistrationCounter{}, &models.Report{}, &models.BotScreen{}, &models.Notification{}, &models.Referral{},
 		&models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{},
 		&models.BotSession{}, &models.UserBlock{}, &models.MaxWebhookEvent{},
 		&models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{},
@@ -108,12 +108,18 @@ func testStudentVerificationInterface(t *testing.T, channel string) {
 
 	var mu sync.Mutex
 	var messages []verificationChatMessage
+	recipients := map[string]int64{}
 	messenger := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sendsMessage := r.URL.Path == "/messages" ||
+		mu.Lock()
+		defer mu.Unlock()
+		mid := len(messages) + 1000
+		sendsMessage := (r.URL.Path == "/messages" && r.Method != http.MethodDelete) ||
+			strings.HasSuffix(r.URL.Path, "/editMessageText") || strings.HasSuffix(r.URL.Path, "/editMessageMedia") ||
 			strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/sendPhoto")
 		if sendsMessage {
 			var payload struct {
 				Text, Caption string
+				Media         struct{ Media, Caption string }
 				Photo         string
 				ChatID        int64 `json:"chat_id"`
 				Markup        struct {
@@ -133,11 +139,19 @@ func testStudentVerificationInterface(t *testing.T, channel string) {
 				return
 			}
 			msg := verificationChatMessage{payload.ChatID, payload.Text, payload.Photo, payload.Markup.Rows}
+			if payload.Media.Media != "" {
+				msg.text, msg.photo = payload.Media.Caption, payload.Media.Media
+			}
 			if msg.text == "" {
 				msg.text = payload.Caption
 			}
 			if r.URL.Path == "/messages" {
 				msg.recipient, _ = strconv.ParseInt(r.URL.Query().Get("user_id"), 10, 64)
+				if r.Method == http.MethodPut {
+					msg.recipient = recipients[r.URL.Query().Get("message_id")]
+				} else {
+					recipients[strconv.Itoa(mid)] = msg.recipient
+				}
 				for _, attachment := range payload.Attachments {
 					switch attachment.Type {
 					case "image":
@@ -154,11 +168,9 @@ func testStudentVerificationInterface(t *testing.T, channel string) {
 					}
 				}
 			}
-			mu.Lock()
 			messages = append(messages, msg)
-			mu.Unlock()
 		}
-		_, _ = io.WriteString(w, `{"ok":true,"success":true}`)
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d},"success":true,"message":{"body":{"mid":"%d"}}}`, mid, mid)
 	}))
 	t.Cleanup(messenger.Close)
 	tg := telegrambot.New(db, "123:fake", "tg-test-secret")

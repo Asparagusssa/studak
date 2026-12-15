@@ -156,6 +156,7 @@ func TestMutualityIsDeletedAfterRetryingOnlyUnsentRecipient(t *testing.T) {
 		t.Fatalf("pending delivery pair reappeared: %v", err)
 	}
 	fail = false
+	now = now.Add(10 * time.Second)
 	if err := DeliverPendingMatch(db, b.ID, a.ID, send); err != nil {
 		t.Fatal(err)
 	}

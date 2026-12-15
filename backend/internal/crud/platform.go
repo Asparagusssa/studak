@@ -66,7 +66,8 @@ func studentPoolProfiles(db *gorm.DB, viewer *models.User) *gorm.DB {
 	return db.Where("users.search_pool = ? OR ("+verifiedCandidate+")", models.SearchPoolAll)
 }
 
-func studentPoolPairAllowed(a, b *models.User) bool {
+// StudentPoolPairAllowed checks the current verification policy for both profiles.
+func StudentPoolPairAllowed(a, b *models.User) bool {
 	if a.Platform() == "web" && b.Platform() == "web" {
 		return true
 	}

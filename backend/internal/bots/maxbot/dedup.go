@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sync"
-	"time"
 
 	"gorm.io/gorm/clause"
 
@@ -67,5 +66,5 @@ func (b *Bot) handleOnce(u Update) error {
 	if err := b.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.MaxWebhookEvent{Key: key}).Error; err != nil {
 		return err
 	}
-	return b.DB.Where("created_at < ?", time.Now().Add(-7*24*time.Hour)).Delete(&models.MaxWebhookEvent{}).Error
+	return nil
 }

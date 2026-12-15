@@ -19,46 +19,52 @@ const (
 )
 
 type CreateUserInput struct {
-	TelegramID             *int64 `json:"telegram_id"`
-	MaxID                  *int64 `json:"max_id"`
-	WebUUID                string `json:"web_uuid"`
-	Name                   string `json:"name"`
-	Age                    int    `json:"age"`
-	Gender                 string `json:"gender"`
-	Bio                    string `json:"bio"`
-	PhotoURL               string `json:"photo_url"`
-	MaxPhotoToken          string `json:"-"`
-	TelegramPhotoID        string `json:"-"`
-	TelegramUsername       string `json:"-"`
-	MaxContact             string `json:"-"`
-	MyUniversityID         *uint  `json:"my_university_id"`
-	SearchMode             string `json:"search_mode"`
-	SearchPool             string `json:"search_pool"`
-	SearchGender           string `json:"-"`
-	PreferredUniversityIDs []uint `json:"preferred_university_ids"`
+	Interests              []string              `json:"interests"`
+	Goal                   string                `json:"goal"`
+	Photos                 []models.ProfilePhoto `json:"-"`
+	TelegramID             *int64                `json:"telegram_id"`
+	MaxID                  *int64                `json:"max_id"`
+	WebUUID                string                `json:"web_uuid"`
+	Name                   string                `json:"name"`
+	Age                    int                   `json:"age"`
+	Gender                 string                `json:"gender"`
+	Bio                    string                `json:"bio"`
+	PhotoURL               string                `json:"photo_url"`
+	MaxPhotoToken          string                `json:"-"`
+	TelegramPhotoID        string                `json:"-"`
+	TelegramUsername       string                `json:"-"`
+	MaxContact             string                `json:"-"`
+	MyUniversityID         *uint                 `json:"my_university_id"`
+	SearchMode             string                `json:"search_mode"`
+	SearchPool             string                `json:"search_pool"`
+	SearchGender           string                `json:"-"`
+	PreferredUniversityIDs []uint                `json:"preferred_university_ids"`
 }
 
 // UpdateUserInput uses pointers so that only provided fields are changed.
 // PreferredUniversityIDs replaces the whole set when non-nil.
 type UpdateUserInput struct {
-	Name                   *string `json:"name"`
-	Age                    *int    `json:"age"`
-	Gender                 *string `json:"gender"`
-	Bio                    *string `json:"bio"`
-	PhotoURL               *string `json:"photo_url"`
-	MaxPhotoToken          *string `json:"-"`
-	TelegramPhotoID        *string `json:"-"`
-	TelegramUsername       *string `json:"-"`
-	MaxContact             *string `json:"-"`
-	MyUniversityID         *uint   `json:"my_university_id"`
-	SearchMode             *string `json:"search_mode"`
-	SearchPool             *string `json:"search_pool"`
-	SearchGender           *string `json:"-"`
-	PreferredUniversityIDs *[]uint `json:"preferred_university_ids"`
+	Interests              *[]string              `json:"interests"`
+	Goal                   *string                `json:"goal"`
+	Photos                 *[]models.ProfilePhoto `json:"-"`
+	Name                   *string                `json:"name"`
+	Age                    *int                   `json:"age"`
+	Gender                 *string                `json:"gender"`
+	Bio                    *string                `json:"bio"`
+	PhotoURL               *string                `json:"photo_url"`
+	MaxPhotoToken          *string                `json:"-"`
+	TelegramPhotoID        *string                `json:"-"`
+	TelegramUsername       *string                `json:"-"`
+	MaxContact             *string                `json:"-"`
+	MyUniversityID         *uint                  `json:"my_university_id"`
+	SearchMode             *string                `json:"search_mode"`
+	SearchPool             *string                `json:"search_pool"`
+	SearchGender           *string                `json:"-"`
+	PreferredUniversityIDs *[]uint                `json:"preferred_university_ids"`
 }
 
 func CreateUser(db *gorm.DB, in CreateUserInput) (*models.User, error) {
-	user := models.User{
+	user := models.User{Interests: append([]string{}, in.Interests...), Goal: in.Goal, Photos: append([]models.ProfilePhoto{}, in.Photos...),
 		TelegramID:       in.TelegramID,
 		MaxID:            in.MaxID,
 		WebUUID:          strings.TrimSpace(in.WebUUID),
@@ -97,11 +103,14 @@ func CreateUser(db *gorm.DB, in CreateUserInput) (*models.User, error) {
 	if user.SearchGender == "" {
 		user.SearchGender = models.SearchGenderAll
 	}
+	if err := prepareProfileExtras(&user); err != nil {
+		return nil, err
+	}
 	if err := validateUser(&user); err != nil {
 		return nil, err
 	}
 
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := UserCountTransaction(db, func(tx *gorm.DB) error {
 		if err := ensureUniversityExists(tx, user.MyUniversityID); err != nil {
 			return err
 		}
@@ -120,6 +129,7 @@ func CreateUser(db *gorm.DB, in CreateUserInput) (*models.User, error) {
 			}
 			return err
 		}
+		recordUserCountChange(tx, userCountState{}, userCountContribution(&user))
 		return nil
 	})
 	if err != nil {
@@ -129,16 +139,29 @@ func CreateUser(db *gorm.DB, in CreateUserInput) (*models.User, error) {
 }
 
 func UpdateUser(db *gorm.DB, id uint, in UpdateUserInput) (*models.User, error) {
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := UserCountTransaction(db, func(tx *gorm.DB) error {
 		var user models.User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, id).Error; err != nil {
 			return wrapNotFound(err)
 		}
 
+		before := userCountContribution(&user)
 		if user.Banned {
 			return ErrBanned
 		}
 		universityChanged := in.MyUniversityID != nil && (user.MyUniversityID == nil || *in.MyUniversityID != *user.MyUniversityID)
+		if in.Interests != nil {
+			user.Interests = append([]string{}, (*in.Interests)...)
+		}
+		if in.Goal != nil {
+			user.Goal = *in.Goal
+		}
+		if in.Photos != nil {
+			user.Photos = append([]models.ProfilePhoto{}, (*in.Photos)...)
+		}
+		if in.Photos == nil && (in.PhotoURL != nil || in.MaxPhotoToken != nil || in.TelegramPhotoID != nil) {
+			user.Photos = []models.ProfilePhoto{}
+		}
 		if in.Name != nil {
 			user.Name = strings.TrimSpace(*in.Name)
 		}
@@ -190,6 +213,9 @@ func UpdateUser(db *gorm.DB, id uint, in UpdateUserInput) (*models.User, error) 
 		if in.SearchPool != nil {
 			user.SearchPool = strings.TrimSpace(*in.SearchPool)
 		}
+		if err := prepareProfileExtras(&user); err != nil {
+			return err
+		}
 		if err := validateUser(&user); err != nil {
 			return err
 		}
@@ -221,6 +247,7 @@ func UpdateUser(db *gorm.DB, id uint, in UpdateUserInput) (*models.User, error) 
 				return invalid("search_mode selected requires preferred_university_ids")
 			}
 		}
+		recordUserCountChange(tx, before, userCountContribution(&user))
 		return nil
 	})
 	if err != nil {

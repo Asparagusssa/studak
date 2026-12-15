@@ -45,6 +45,11 @@ func (b *Bot) handlePrivacy(s *models.BotSession, payload string) error {
 			return err
 		}
 		user.Paused = paused
+		if paused {
+			b.confirm("Анкета на паузе")
+		} else {
+			b.confirm("Анкета снова в поиске")
+		}
 		intro := "Анкета снова в поиске ✨"
 		if paused {
 			intro = "Анкета на паузе 🌙"
@@ -90,6 +95,7 @@ func (b *Bot) handlePrivacy(s *models.BotSession, payload string) error {
 		if err != nil {
 			return err
 		}
+		b.confirm("Пользователь заблокирован")
 		return b.send(s.ExternalID, "Пользователь заблокирован. Вы больше не увидите анкеты друг друга в Студаке. Уже полученный контакт останется у собеседника.", [][]Button{
 			{CallbackButton("Заблокированные", "privacy:blocked:0"), CallbackButton("В меню", "menu:home")},
 		})
@@ -107,6 +113,7 @@ func (b *Bot) handlePrivacy(s *models.BotSession, payload string) error {
 		if err := crud.UnblockUser(b.DB, user.ID, peerID); err != nil {
 			return err
 		}
+		b.confirm("Блокировка снята")
 		return b.showBlocked(s, user.ID, 0, "Блокировка снята. Прежний мэтч не восстановится.")
 	default:
 		return b.resume(s, staleButtonText)
