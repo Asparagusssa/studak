@@ -62,10 +62,7 @@ func (b *Bot) showInvite(s *models.BotSession) error {
 		host = "https://t.me/"
 	}
 	link := host + url.PathEscape(username) + "?start=ref_" + code
-	intro := fmt.Sprintf("По твоей ссылке завершили регистрацию: %d.\n%s\n\nПерешли следующее сообщение друзьям. Приглашение засчитается после публикации анкеты нового пользователя.", count, referralPromise)
-	if err := b.send(s.ExternalID, intro, [][]Button{{CallbackButton("В меню", "menu:home")}}); err != nil {
-		return err
-	}
+	intro := fmt.Sprintf("По твоей ссылке завершили регистрацию: %d.\nПриглашение засчитается после публикации анкеты нового пользователя.", count)
 	ad := "Студак 🎓\nЗнакомься со студентами вузов и колледжей Удмуртии!\n\nСоздай анкету с фото, находи интересных людей и получай контакт после взаимной симпатии. Можно искать в своём учебном заведении или в других.\n\n" + referralPromise
 	rows := [][]Button{{{Type: "link", Text: "Открыть Студак", URL: link}}}
 	if b.channel() == "telegram" {
@@ -73,7 +70,12 @@ func (b *Bot) showInvite(s *models.BotSession) error {
 	} else {
 		rows = append(rows, []Button{{Type: "clipboard", Text: "Скопировать приглашение", Payload: ad + "\n\n" + link}})
 	}
-	return b.sendHistory(s.ExternalID, ad+"\n\n"+link, rows)
+	rows = append(rows, []Button{CallbackButton("В меню", "menu:home")})
+	if err := b.sendHistory(s.ExternalID, intro+"\n\n"+ad+"\n\n"+link, rows); err != nil {
+		return err
+	}
+	b.confirm("Ссылка готова")
+	return nil
 }
 
 func (b *Bot) emptyFeed(s *models.BotSession, userID uint) error {

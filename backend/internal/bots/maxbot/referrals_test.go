@@ -23,7 +23,7 @@ func TestMaxDeepLinkCreditsRegistrationAndBuildsForwardablePromo(t *testing.T) {
 	must(err)
 	code, err := crud.EnsureInviteCode(db, inviter.ID)
 	must(err)
-	messenger := &adminTestMessenger{}
+	messenger := &verificationUIMessenger{}
 	bot := &Bot{DB: db, Username: "StudakMaxBot", Messenger: messenger}
 	must(bot.HandleUpdate(Update{UpdateType: "bot_started", Payload: "ref_" + code, User: &User{UserID: 951, Name: "Борис"}}))
 	session, err := bot.session(951)
@@ -51,12 +51,17 @@ func TestMaxDeepLinkCreditsRegistrationAndBuildsForwardablePromo(t *testing.T) {
 	if n != 1 {
 		t.Fatal("MAX invitation not credited")
 	}
+	before := len(messenger.sent)
 	must(bot.onCallback(id, "menu:invite"))
-	if !strings.Contains(messenger.text, "https://max.ru/StudakMaxBot?start=ref_"+code) || !strings.Contains(messenger.text, referralPromise) {
+	if len(messenger.sent) != before+1 {
+		t.Fatal("invitation should be delivered in one message")
+	}
+	message := messenger.sent[before]
+	if !strings.Contains(message.text, "https://max.ru/StudakMaxBot?start=ref_"+code) || !strings.Contains(message.text, referralPromise) || !strings.Contains(message.text, "завершили регистрацию: 1") {
 		t.Fatal("MAX promo link or promise missing")
 	}
 	clipboard := false
-	for _, row := range messenger.buttons {
+	for _, row := range message.rows {
 		for _, button := range row {
 			if button.Type == "clipboard" && strings.Contains(button.Payload, "ref_"+code) {
 				clipboard = true
