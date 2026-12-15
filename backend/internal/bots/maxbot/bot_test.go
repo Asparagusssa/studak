@@ -432,7 +432,7 @@ func testDB(path string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := db.AutoMigrate(&models.RegistrationCounter{}, &models.Report{}, &models.BotScreen{}, &models.Notification{}, &models.Referral{}, &models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.BotSession{}, &models.MaxRelay{}, &models.UserBlock{}, &models.MaxWebhookEvent{}, &models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{}); err != nil {
+	if err := db.AutoMigrate(&models.RegistrationCounter{}, &models.Report{}, &models.BotScreen{}, &models.Notification{}, &models.Referral{}, &models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.MatchCooldown{}, &models.BotSession{}, &models.MaxRelay{}, &models.UserBlock{}, &models.MaxWebhookEvent{}, &models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{}); err != nil {
 		return nil, err
 	}
 	if err := db.Create(&models.StaffPolicyLock{ID: 1}).Error; err != nil {

@@ -99,7 +99,7 @@ func randomPivot(maxID uint) (uint, error) {
 }
 
 func feedCandidates(db *gorm.DB, me *models.User, excludeReactions bool) (*gorm.DB, error) {
-	q := eligibleProfiles(excludeBlocked(db.Model(&models.User{}), me.ID), me).
+	q := eligibleProfiles(excludeRecentMatches(excludeBlocked(db.Model(&models.User{}), me.ID), me.ID), me).
 		Where("users.id <> ? AND users.paused = ?", me.ID, false).
 		Where("users.age BETWEEN ? AND ?", max(MinAge, me.Age-2), min(MaxAge, me.Age+2))
 

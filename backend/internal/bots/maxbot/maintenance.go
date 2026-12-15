@@ -37,6 +37,9 @@ func RunMaintenance(ctx context.Context, db *gorm.DB) {
 		if err == nil {
 			err = crud.CleanupDeadNotifications(db.WithContext(work))
 		}
+		if cleanupErr := crud.PurgeExpiredMatchCooldowns(db.WithContext(work)); cleanupErr != nil && ctx.Err() == nil {
+			logx.Error("expired match cooldown cleanup", cleanupErr)
+		}
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			logx.Error("webhook cleanup failed", err)

@@ -2,6 +2,7 @@ package maxbot
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -162,11 +163,12 @@ func TestIncomingLikesAndDirectContacts(t *testing.T) {
 		t.Fatal("sent a cancelled message")
 	}
 	click(202, "write", anna.ID)
-	_, err = crud.SetLike(db, anna.ID, boris.ID, false)
-	must(err)
-	message(202, "after-unmatch", "Сообщение после отмены мэтча")
-	if countText("101", "Сообщение после отмены мэтча") != 0 {
-		t.Fatal("sent a message after the match stopped being mutual")
+	if _, err := crud.SetLike(db, anna.ID, boris.ID, false); !errors.Is(err, crud.ErrAlreadyExists) {
+		t.Fatalf("old reaction bypassed the match cooldown: %v", err)
+	}
+	message(202, "after-match", "Сообщение после мэтча")
+	if countText("101", "Сообщение после мэтча") != 0 {
+		t.Fatal("sent a message through a legacy button after a match")
 	}
 
 	click(303, "like", anna.ID)

@@ -90,6 +90,13 @@ func setLike(db *gorm.DB, fromUserID, toUserID uint, isLike, once, inbox bool) (
 		if blocked {
 			return ErrNotFound
 		}
+		coolingDown, err := matchCoolingDown(tx, fromUserID, toUserID)
+		if err != nil {
+			return err
+		}
+		if coolingDown {
+			return ErrAlreadyExists
+		}
 		for _, user := range users {
 			if user.Paused {
 				if user.ID == fromUserID {

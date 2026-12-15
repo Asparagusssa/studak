@@ -22,7 +22,7 @@ func feedDB(t *testing.T, now *time.Time) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&models.Notification{}, &models.Referral{}, &models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.UserBlock{}, &models.BotSession{}, &models.StudentVerificationRequest{}); err != nil {
+	if err := db.AutoMigrate(&models.Notification{}, &models.Referral{}, &models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.MatchCooldown{}, &models.UserBlock{}, &models.BotSession{}, &models.StudentVerificationRequest{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Create(&models.ServiceState{ID: 1, Started: true}).Error; err != nil {

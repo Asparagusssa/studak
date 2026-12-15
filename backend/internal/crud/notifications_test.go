@@ -118,6 +118,36 @@ func TestMatchDeliveryDoesNotHoldTransactionAcrossSend(t *testing.T) {
 		t.Fatalf("delivery held connection/lock across send: sent=%d err=%v", sent, err)
 	}
 }
+func TestQueuedMatchDeliveryStartsCooldownAfterBothAcknowledgements(t *testing.T) {
+	now := time.Now().UTC()
+	db := feedDB(t, &now)
+	a := feedUser(t, db, "А", "male", "all", 21)
+	b := feedUser(t, db, "Б", "female", "all", 20)
+	for _, pair := range [][2]uint{{a.ID, b.ID}, {b.ID, a.ID}} {
+		if _, err := SetLike(db, pair[0], pair[1], true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, wantCooldown := range []bool{false, true} {
+		job, err := claimNotification(db, "web", "kind = ?", "match")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := AckNotification(db, job); err != nil {
+			t.Fatal(err)
+		}
+		active, err := matchCoolingDown(db, a.ID, b.ID)
+		if err != nil || active != wantCooldown {
+			t.Fatalf("cooldown active=%v after acknowledgement, want %v: %v", active, wantCooldown, err)
+		}
+	}
+	for _, pair := range [][2]uint{{a.ID, b.ID}, {b.ID, a.ID}} {
+		if _, err := AssessmentCandidate(db, pair[0], pair[1], false, false); !errors.Is(err, ErrNoProfiles) {
+			t.Fatalf("saved card was eligible during the cooldown: %v", err)
+		}
+	}
+}
+
 func TestNotificationLeaseRetryDelayAndStaleAcknowledgement(t *testing.T) {
 	now := time.Now()
 	db := feedDB(t, &now)

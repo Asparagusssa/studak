@@ -109,7 +109,7 @@ func NotificationUsers(db *gorm.DB, job *models.Notification) (*models.User, *mo
 	}
 	var count int64
 	if job.Kind == "match" {
-		if job.ReactionID == nil {
+		if job.ReactionID == nil || !StudentPoolPairAllowed(&recipient, &peer) {
 			return nil, nil, ErrNotFound
 		}
 		err = db.Model(&models.Like{}).Where("likes.id = ?", *job.ReactionID).Where("from_user_id = ? AND to_user_id = ? AND is_like = ? AND is_mutual = ? AND match_notified = ?", recipient.ID, peer.ID, true, true, false).Where("EXISTS (SELECT 1 FROM likes AS reverse_like WHERE reverse_like.from_user_id = ? AND reverse_like.to_user_id = ? AND reverse_like.is_like = ? AND reverse_like.is_mutual = ?)", peer.ID, recipient.ID, true, true).Count(&count).Error
@@ -145,16 +145,20 @@ func AckNotification(db *gorm.DB, job *models.Notification) error {
 			return nil
 		}
 		a, b := job.RecipientID, *job.PeerID
-		if err := tx.Model(&models.Like{}).Where("id = ? AND from_user_id = ? AND to_user_id = ? AND is_mutual = ?", *job.ReactionID, a, b, true).Update("match_notified", true).Error; err != nil {
+		updated := tx.Model(&models.Like{}).Where("id = ? AND from_user_id = ? AND to_user_id = ? AND is_like = ? AND is_mutual = ? AND match_notified = ?", *job.ReactionID, a, b, true, true, false).Update("match_notified", true)
+		if updated.Error != nil || updated.RowsAffected == 0 {
+			return updated.Error
+		}
+		var delivered int64
+		pair := tx.Model(&models.Like{}).Where("((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)) AND is_like = ? AND is_mutual = ?", a, b, b, a, true, true)
+		if err := pair.Session(&gorm.Session{}).Where("match_notified = ?", true).Count(&delivered).Error; err != nil {
 			return err
 		}
-		var pending int64
-		q := tx.Model(&models.Like{}).Where("((from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)) AND is_mutual = ?", a, b, b, a, true)
-		if err := q.Where("match_notified = ?", false).Count(&pending).Error; err != nil {
-			return err
-		}
-		if pending == 0 {
-			if err := tx.Where("(from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)", a, b, b, a).Delete(&models.Like{}).Error; err != nil {
+		if delivered == 2 {
+			if err := saveMatchCooldown(tx, a, b); err != nil {
+				return err
+			}
+			if err := pair.Delete(&models.Like{}).Error; err != nil {
 				return err
 			}
 			return tx.Where("kind = ? AND ((recipient_id = ? AND peer_id = ?) OR (recipient_id = ? AND peer_id = ?))", "match", a, b, b, a).Delete(&models.Notification{}).Error

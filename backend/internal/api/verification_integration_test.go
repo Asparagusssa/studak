@@ -82,7 +82,7 @@ func testStudentVerificationInterface(t *testing.T, channel string) {
 	}
 	must(db.AutoMigrate(
 		&models.RegistrationCounter{}, &models.Report{}, &models.BotScreen{}, &models.Notification{}, &models.Referral{},
-		&models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{},
+		&models.ServiceState{}, &models.University{}, &models.User{}, &models.Like{}, &models.MatchCooldown{},
 		&models.BotSession{}, &models.UserBlock{}, &models.MaxWebhookEvent{},
 		&models.StudentVerificationRequest{}, &models.StaffGrant{}, &models.StaffAudit{}, &models.StaffPolicyLock{},
 	))
@@ -368,6 +368,10 @@ func testStudentVerificationInterface(t *testing.T, channel string) {
 	for _, id := range []int64{memberID, otherMemberID} {
 		if msg := last(id); !strings.Contains(msg.text, "Симпатия взаимна") {
 			t.Fatalf("participant %d did not see the match: %+v", id, msg)
+		}
+		post(id, "", "menu:feed", "")
+		if msg := last(id); !strings.Contains(msg.text, "Новых анкет") {
+			t.Fatalf("participant %d saw a profile right after a match: %+v", id, msg)
 		}
 	}
 }

@@ -42,7 +42,7 @@ func AssessmentCandidate(db *gorm.DB, owner, peer uint, inbox, excludeAnswered b
 }
 
 func incomingCandidates(db *gorm.DB, viewer *models.User, excludeAnswered bool) *gorm.DB {
-	q := eligibleProfiles(excludeBlocked(db.Model(&models.User{}), viewer.ID), viewer).
+	q := eligibleProfiles(excludeRecentMatches(excludeBlocked(db.Model(&models.User{}), viewer.ID), viewer.ID), viewer).
 		Where("users.id <> ? AND users.paused = ?", viewer.ID, false).
 		Joins("JOIN likes AS incoming ON incoming.from_user_id = users.id").
 		Where("incoming.to_user_id = ? AND incoming.is_like = ? AND incoming.is_mutual = ?", viewer.ID, true, false)

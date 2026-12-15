@@ -119,7 +119,7 @@ func TestUniversityCountsStayInsideMessenger(t *testing.T) {
 	}
 }
 
-func TestMutualityIsDeletedAfterRetryingOnlyUnsentRecipient(t *testing.T) {
+func TestMutualityDeliveryAndMatchCooldown(t *testing.T) {
 	now := time.Now()
 	db := feedDB(t, &now)
 	a := feedUser(t, db, "А", "male", "all", 21)
@@ -171,7 +171,33 @@ func TestMutualityIsDeletedAfterRetryingOnlyUnsentRecipient(t *testing.T) {
 	if sent[a.ID] != 1 || sent[b.ID] != 1 {
 		t.Fatal("redelivered deleted match")
 	}
-	if next, err := GetNextProfile(db, a.ID); err != nil || next.ID != b.ID {
-		t.Fatalf("pair excluded after forgetting match: %v", err)
+	assertHidden := func() {
+		t.Helper()
+		for _, pair := range [][2]uint{{a.ID, b.ID}, {b.ID, a.ID}} {
+			if _, err := GetNextProfile(db, pair[0]); !errors.Is(err, ErrNoProfiles) {
+				t.Fatalf("pair reappeared during cooldown: %v", err)
+			}
+			if _, err := ReactOnce(db, pair[0], pair[1], true, false); !errors.Is(err, ErrAlreadyExists) {
+				t.Fatalf("old button bypassed cooldown: %v", err)
+			}
+		}
+	}
+	assertHidden()
+	now = now.Add(14*24*time.Hour - time.Second)
+	assertHidden()
+	now = now.Add(time.Second)
+	for _, pair := range [][2]uint{{a.ID, b.ID}, {b.ID, a.ID}} {
+		if next, err := GetNextProfile(db, pair[0]); err != nil || next.ID != pair[1] {
+			t.Fatalf("pair did not return after 14 days: %v", err)
+		}
+	}
+	if result, err := ReactOnce(db, a.ID, b.ID, true, false); err != nil || !result.NewLike || result.NewMatch {
+		t.Fatalf("new like unavailable after cooldown: %+v %v", result, err)
+	}
+	if err := PurgeExpiredMatchCooldowns(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.MatchCooldown{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("expired cooldown retained: count=%d err=%v", count, err)
 	}
 }
